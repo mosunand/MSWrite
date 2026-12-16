@@ -12,8 +12,13 @@
 ### 编辑
 - 所见即所得(IR)即时渲染,`Ctrl+/` 切换源码/分屏模式
 - 公式(KaTeX)、Mermaid 图表、代码高亮、任务列表、表格、脚注、TOC
-- 行内公式 `$x_0$` 编辑时保留源码、悬浮气泡预览;「优先 LaTeX 风格」可将
-  `\(...\)` / `\[...\]` 自动转换为 `$...$` / `$$...$$`(可撤销,不扫描旧文档)
+- **经典表格(默认开)**:表格占满正文宽度、各列等宽、细边框与表头底色,
+  外观对齐 Typora;`设置 → 经典表格` 可关闭,退回原有的自动列宽横向滚动样式
+- **公式双模式**:「MathJax 公式模式」渲染 `\(...\)` / `\[...\]`(GPT 输出
+  格式);再勾「兼容 $ 公式(双渲染)」则 `$...$` / `$$...$$` 同时渲染,同一文档
+  两族定界符可混用(统一 MathJax 引擎);「优先 LaTeX 风格」可把代码块里
+  完整的 `$$` 公式块与 HTML 转义形式修复成标准公式(可撤销)
+- 行内公式 `$x_0$` 编辑时保留源码、悬浮气泡预览
 - 兼容 `** openai **` 等内侧带空格的粗体标记,保留原文与空格
 - `Ctrl+1~6` 标题升降级保留光标相对位置与选区方向
 - 右键菜单给选中文字上色(落盘为 `<font color>` 标记,可移植)
@@ -29,7 +34,8 @@
 
 ### 搜索与导出
 - `Ctrl+F` 当前文档查找替换;`Ctrl+Shift+F` 工作区全库搜索(递归 *.md)
-- 导出 HTML / PDF(A4 所见即所得)/ Word(兼容 HTML)
+- 导出 HTML / PDF(A4 所见即所得)/ Word(兼容 HTML)/ TXT / HTML 无样式 / 长图 PNG
+- 导出与打印跟随「经典表格」开关,所见即所得
 
 ### PDF 阅读
 - 文字选择、复制、搜索高亮、连续滚动、目录跳转
@@ -48,6 +54,35 @@
 ### 主题
 - 浅色(GitHub)/ 夜间(Dark)/ 纸白(WeChat),默认跟随系统深浅色
 - 编辑器、PDF、AI 窗口、全部对话框统一跟随
+
+## 版本号
+
+发版只改一个文件：`src/version.h`。改 `MSWRITE_VERSION_MAJOR / MINOR / PATCH` 三个数字；
+预发布版本再加 `MSWRITE_VERSION_SUFFIX`（如 `"beta"`，正式版写空串 `""`），
+显示为 `3.5.0-beta`。程序内显示（关于 / 欢迎页）、Windows 文件属性（`app.rc` 由 CMake 生成）、
+安装包版本（`scripts/make-installer.ps1` 解析后传给 Inno Setup）都会自动跟随，
+不需要在别处再改版本。
+
+## 数据存放（绿色便携）
+
+所有配置、缓存、日志与 AI 数据默认跟随 exe，**不写 C 盘**（注册表与 %APPDATA%
+仅在老版本升级时读取一次并自动迁入）。布局：
+
+```
+<exe>/MSWriteData/
+  mswrite.ini           全部应用配置（原注册表，首启自动迁移）
+  ai-providers.json     AI 供应商 + API Key（原 %APPDATA%，首启迁入）
+  ai-session.json       AI 对话会话（同上）
+  usage.bin             书写量统计（每日新增字/词，二进制，每天 8 字节）
+  logs/                 mswrite.log、ai-doctor.txt、ai-smoke.txt
+  cache/webview-data/   WebView2 用户数据
+  cache/export-tmp/     导出/打印临时页
+  documents/            默认文档保存目录（可在「设置 → 文档保存位置」改到任意位置）
+  images/               中央图片池（跟随文档保存位置派生）
+```
+
+整个 MSWriteData 拷走即完成迁移，卸载不残留；文档、AI 供应商配置也可以在
+设置里指到任意磁盘位置。
 
 ## 环境要求
 
@@ -103,6 +138,7 @@ Mswrite/
 │     ├─ AiCcSwitch.*      # cc-switch 只读导入
 │     ├─ ChatWebView.*     # 对话页 WebView(渲染状态机/自愈)
 │     └─ AiModelPicker.h   # 供应商/模型两级切换弹层
+├─ modelsetting.json      # 常见模型能力目录(智能配置数据源,可直接编辑)
 ├─ resources/
 │  ├─ web/                 # editor.html + bridge.js(Vditor 内核) + chat.html(对话页)
 │  ├─ skills/              # 内置 AI 写作技能(SKILL.md)
@@ -110,7 +146,8 @@ Mswrite/
 │  └─ pdf/                 # PDF 阅读器 QML
 ├─ third_party/webview2/   # WebView2 SDK(WebView2.h + Loader.dll)
 ├─ installer/Mswrite.iss   # Inno Setup 6 安装脚本
-└─ scripts/                # 便携版/安装版打包 + 凭据审计
+└─ scripts/                # 打包/凭据审计(run-tests.cjs 统一测试入口)
+   └─ tests/               # 回归测试源码(node+cpp,不进主程序)
 ```
 
 ## 架构要点
@@ -152,3 +189,12 @@ Mswrite/
 ## 许可证
 
 本项目源码以仓库根目录 `LICENSE` 所载许可发布。
+
+
+普通构建默认只生成 Mswrite 主程序及其运行依赖。测试和独立打印演示程序默认关闭。
+需要测试时使用单独目录，例如 `cmake -S . -B build-tests -DMSWRITE_BUILD_TESTS=ON`（沿用同一 Qt/编译器配置），不要把测试截图、临时脚本和报告混入日常 `build`。
+独立打印演示程序需要显式启用 `-DMSWRITE_BUILD_PRINT_DEMO=ON`。
+
+删除构建目录前先关闭其中运行的程序，并保留 exe 同级的 `MSWriteData`（含
+`mswrite.ini`、AI 配置/会话、`logs/`、`cache/webview-data`）以及自行保存的文档；
+这些运行数据不是可重新编译生成的文件。

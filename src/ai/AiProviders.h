@@ -21,6 +21,9 @@ struct AiProvider {
     QString currentModel;         // 当前选中的模型 id(空 = 第一个启用的)
     QString importedFrom;  // 来源标记(cc-switch:app/name),不参与业务
     QString importedId;    // 稳定来源标识(cc-switch:app/id)，改名后仍可去重
+    // 上次导入时来源值的指纹(key/url/model/protocol):自动导入时,当前值
+    // 与指纹不符 = 用户本地改过,不得静默覆盖/删除(配置数据丢失防线)
+    QString importedHash;
     QJsonObject sourceConfig;
 
     // 有效当前模型:models 优先(currentModel → 第一个启用项),旧字段兜底

@@ -7,7 +7,16 @@
 ; (MSWriteData),用户目录下没有权限问题;装 Program Files 需要额外授权。
 
 #define AppName "Mswrite"
-#define AppVersion "3.2.0"
+; 版本号唯一来源:src/version.h。scripts\make-installer.ps1 解析后传入:
+;   /DAppVersion=3.5.0-beta(显示串,可含预发布后缀)
+;   /DAppVersionNumeric=3.5.0(纯数字,给 VersionInfoVersion)
+; 手动直接编译本脚本时才用下面的回退值。
+#ifndef AppVersion
+#define AppVersion "0.0.0"
+#endif
+#ifndef AppVersionNumeric
+#define AppVersionNumeric "0.0.0"
+#endif
 #define AppPublisher "moshuai"
 #define AppExe "Mswrite.exe"
 ; 安装源:由 make-installer.ps1 准备的干净暂存目录(已剔除运行期产物:
@@ -22,11 +31,12 @@ AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName={#AppName} {#AppVersion}
 AppPublisher={#AppPublisher}
-VersionInfoVersion={#AppVersion}.0
+VersionInfoVersion={#AppVersionNumeric}.0
 VersionInfoCompany={#AppPublisher}
 VersionInfoDescription={#AppName} Setup
 VersionInfoProductName={#AppName}
-VersionInfoProductVersion={#AppVersion}
+; 必须纯数字:Inno 的 Version 指令不接受 "-beta" 后缀(显示串走 AppVersion)
+VersionInfoProductVersion={#AppVersionNumeric}
 DefaultDirName={localappdata}\Programs\Mswrite
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
@@ -66,10 +76,11 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; Tasks: desktopico
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
-; 卸载清掉运行期缓存/临时文件;MSWriteData(用户保存的文档)保留不删
-Type: filesandordirs; Name: "{app}\webview-data"
-Type: filesandordirs; Name: "{app}\export-tmp"
-Type: files; Name: "{app}\mswrite.log"
+; 卸载清掉运行期缓存/临时文件(可移植化后的真实路径在 MSWriteData 下;
+; MSWriteData 里用户保存的文档保留不删,见下方卸载提示)
+Type: filesandordirs; Name: "{app}\MSWriteData\cache\webview-data"
+Type: filesandordirs; Name: "{app}\MSWriteData\cache\export-tmp"
+Type: files; Name: "{app}\MSWriteData\logs\mswrite.log"
 
 [Code]
 // 安装前检查 WebView2 运行时(Win10/11 通常自带;缺失只提示不阻断)

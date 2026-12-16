@@ -52,8 +52,14 @@ public:
     // 执行脚本并回传结果(诊断用;结果为 JSON 字符串)
     void evalWithResult(const QString &js, std::function<void(const QString &)> result);
 
-    // 打开开发者工具(Shift+F12)
+    // 打开开发者工具(Shift+F12)。全局门禁:默认禁用,见 setDevToolsEnabled
     void openDevTools();
+
+    // 开发者工具的全局开关(隐藏功能):默认关闭,任何宿主都打不开 DevTools,
+    // 新建宿主同样继承该状态。宿主用隐藏快捷键 Ctrl+~ 验证密码后解锁,
+    // 本次运行内有效;设置 MSWRITE_DEV 环境变量的开发构建默认开启。
+    static void setDevToolsEnabled(bool on);
+    static bool devToolsEnabled();
 
     // 整链重建:关闭现有 COM 控制器与页面,用原参数完全重新创建。
     // 用于页面进入无法自愈的死态(消息管道断/渲染永挂)时的终极自愈,
@@ -75,6 +81,14 @@ public:
 
     // 当前页面打印为 PDF(A4 纵向);完成后回调 done(成功与否, HRESULT 错误码)
     void printToPdf(const QString &outputPath, std::function<void(bool, HRESULT)> done);
+
+    // 调起系统打印对话框(Chromium 打印预览)。done(S_OK)=对话框已调起;
+    // 运行时过旧返回 E_NOINTERFACE。与 printToPdf 共用并发护栏
+    void showPrintUI(std::function<void(bool, HRESULT)> done);
+
+    // 整页截长图为 PNG(CapturePreview;调用方先等渲染并拉大宿主)。
+    // 与 printToPdf 共用并发护栏
+    void capturePreviewToFile(const QString &path, std::function<void(bool, HRESULT)> done);
 
     // 等待页面渲染真正完成(字体/图片就绪 + 双帧)后回调
     void waitRendered(std::function<void()> done);
@@ -127,4 +141,5 @@ private:
     quint64 m_printGeneration = 0;
     bool m_createOnShow = false;
     qint64 m_lastRecreateAt = 0;   // 上次整链重建时刻:600ms 内的重复触发合并
+    bool m_recreatePending = false;   // 去抖窗口内的重建请求(窗口过后补一次)
 };

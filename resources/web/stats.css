@@ -1,0 +1,125 @@
+/* Mswrite 使用统计页 — 深色/浅色双主题(GitHub 式热力图) */
+:root {
+  color-scheme: dark;
+  --bg: #0b0e14;
+  --panel: #12151d;
+  --panel-2: #171b25;
+  --line: rgba(148, 163, 198, .14);
+  --fg: #e8ecf5;
+  --muted: #8f9cb3;
+  --accent: #6d8dff;
+  --accent-soft: rgba(109, 141, 255, .16);
+  --shadow: 0 10px 30px rgba(0, 0, 0, .35);
+  --lv0: #161b26;
+  --lv1: #0e4429;
+  --lv2: #006d32;
+  --lv3: #26a641;
+  --lv4: #39d353;
+  --lv5: #7ee787;
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #eef1f8;
+  --panel: #ffffff;
+  --panel-2: #f6f8fc;
+  --line: rgba(28, 42, 80, .12);
+  --fg: #1d2434;
+  --muted: #61708a;
+  --accent: #3f6fff;
+  --accent-soft: rgba(63, 111, 255, .10);
+  --shadow: 0 8px 24px rgba(30, 45, 90, .08);
+  --lv0: #ebedf0;
+  --lv1: #9be9a8;
+  --lv2: #40c463;
+  --lv3: #30a14e;
+  --lv4: #216e39;
+  --lv5: #0f5323;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; }
+html { scrollbar-color: #c8cfd9 transparent; scrollbar-width: thin; }
+:root[data-theme="dark"], html[data-theme="dark"] { scrollbar-color: #4d5560 #202329; }
+body {
+  background: var(--bg);
+  color: var(--fg);
+  font-family: "Microsoft YaHei UI", "Segoe UI", system-ui, sans-serif;
+  font-size: 13px;
+}
+#page { max-width: 1240px; margin: 0 auto; padding: 28px 28px 36px; }
+
+#head { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; }
+#head h1 { margin: 0 0 6px; font-size: 24px; font-weight: 700; letter-spacing: .5px; }
+#head .sub { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.7; }
+#head .pill {
+  display: inline-flex; align-items: center; height: 34px; padding: 0 16px;
+  border: 1px solid var(--line); border-radius: 999px;
+  background: var(--panel); color: var(--fg); font-weight: 600; font-size: 12.5px;
+}
+
+.cards { display: grid; grid-template-columns: repeat(5, 1fr); gap: 14px; margin-top: 22px; }
+.card {
+  position: relative; padding: 16px 18px 14px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 14px;
+  box-shadow: var(--shadow);
+}
+.card.accent::before {
+  content: ""; position: absolute; left: 0; right: 0; top: 0; height: 3px;
+  border-radius: 14px 14px 0 0; background: linear-gradient(90deg, var(--accent), #8f6dff);
+}
+.card .label { display: block; color: var(--muted); font-size: 12px; margin-bottom: 10px; }
+.card .value { display: block; font-size: 26px; font-weight: 700; letter-spacing: .3px; }
+.card .value em { font-style: normal; font-size: 14px; color: var(--muted); font-weight: 600; }
+.card.accent .value { color: var(--accent); }
+.card .hint { display: block; margin-top: 8px; color: var(--muted); font-size: 11.5px; }
+
+.heat-card {
+  margin-top: 16px; padding: 18px 20px 14px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: 14px;
+  box-shadow: var(--shadow);
+}
+.heat-head { display: flex; align-items: center; justify-content: space-between; }
+.heat-head h2 { margin: 0; font-size: 15px; font-weight: 650; }
+.legend { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); font-size: 11.5px; }
+.legend i { width: 12px; height: 12px; border-radius: 3px; display: inline-block; }
+.legend .lv0 { background: var(--lv0); }
+.legend .lv1 { background: var(--lv1); }
+.legend .lv2 { background: var(--lv2); }
+.legend .lv3 { background: var(--lv3); }
+.legend .lv4 { background: var(--lv4); }
+.legend .lv5 { background: var(--lv5); }
+
+.months {
+  display: grid; margin: 14px 0 4px 34px; color: var(--muted); font-size: 11px;
+}
+.months span { grid-row: 1; white-space: nowrap; }
+.heat-body { display: flex; gap: 8px; }
+.weekdays {
+  display: grid; grid-template-rows: repeat(7, 1fr); width: 26px;
+  color: var(--muted); font-size: 10.5px; text-align: right; padding-right: 6px;
+}
+.weekdays span { align-self: center; }
+.grid {
+  flex: 1; display: grid; grid-auto-flow: column; grid-template-rows: repeat(7, 1fr);
+  gap: 3px;
+}
+.cell {
+  width: 100%; aspect-ratio: 1; border-radius: 3px; background: var(--lv0);
+  transition: transform .08s ease, outline-color .08s ease;
+  outline: 1px solid transparent;
+}
+.cell:hover { transform: scale(1.18); outline-color: rgba(255, 255, 255, .25); }
+.cell.lv1 { background: var(--lv1); }
+.cell.lv2 { background: var(--lv2); }
+.cell.lv3 { background: var(--lv3); }
+.cell.lv4 { background: var(--lv4); }
+.cell.lv5 { background: var(--lv5); }
+.cell.today { outline: 1.5px solid var(--accent); outline-offset: 1px; }
+.cell.blank { visibility: hidden; }
+
+#heatFoot {
+  margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--line);
+  color: var(--muted); font-size: 12px;
+}
+@media (max-width: 1000px) {
+  .cards { grid-template-columns: repeat(2, 1fr); }
+}

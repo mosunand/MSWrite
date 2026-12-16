@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; base-uri 'none'">
+  <title>使用统计</title>
+  <link rel="stylesheet" href="stats.css?v=1">
+</head>
+<body>
+  <main id="page">
+    <header id="head">
+      <div class="head-text">
+        <h1>使用统计</h1>
+        <p class="sub">本地记录 · 每天留下的书写字数(中文按字、英文按词)<br>删除今日内容会相应减少,AI 写入计入,图片不计</p>
+      </div>
+      <div class="head-right">
+        <span class="pill" id="todayPill">今天 0</span>
+      </div>
+    </header>
+
+    <section class="cards">
+      <article class="card accent">
+        <span class="label">累计字词</span>
+        <b class="value" id="total">0</b>
+        <span class="hint">全部历史书写量</span>
+      </article>
+      <article class="card">
+        <span class="label">峰值单日</span>
+        <b class="value" id="peak">0</b>
+        <span class="hint" id="peakDay">—</span>
+      </article>
+      <article class="card">
+        <span class="label">当前连续</span>
+        <b class="value" id="streakCur">0 <em>天</em></b>
+        <span class="hint">今天没写从昨天起算</span>
+      </article>
+      <article class="card">
+        <span class="label">最长连续</span>
+        <b class="value" id="streakMax">0 <em>天</em></b>
+        <span class="hint">历史最长不间断书写</span>
+      </article>
+      <article class="card">
+        <span class="label">今日新增</span>
+        <b class="value" id="today">0</b>
+        <span class="hint">删今日内容会减少</span>
+      </article>
+    </section>
+
+    <section class="heat-card">
+      <div class="heat-head">
+        <h2>书写活动 · 近一年</h2>
+        <div class="legend">
+          <span>少</span>
+          <i class="lv0"></i><i class="lv1"></i><i class="lv2"></i><i class="lv3"></i><i class="lv4"></i><i class="lv5"></i>
+          <span>多</span>
+        </div>
+      </div>
+      <div id="months" class="months"></div>
+      <div class="heat-body">
+        <div id="weekdays" class="weekdays"></div>
+        <div id="grid" class="grid"></div>
+      </div>
+      <footer id="heatFoot">近一年累计 0 字词 · 活跃 0 天</footer>
+    </section>
+  </main>
+  <script defer src="stats.js?v=1"></script>
+</body>
+</html>

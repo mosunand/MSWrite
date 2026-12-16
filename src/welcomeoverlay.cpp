@@ -1,5 +1,6 @@
 // welcomeoverlay.cpp — see welcomeoverlay.h.
 
+#include "fileservice.h"
 #include "welcomeoverlay.h"
 
 #include "uidialogs.h"
@@ -37,8 +38,8 @@ WelcomeOverlay::WelcomeOverlay(QWidget *host)
     setWindowModality(Qt::ApplicationModal);
     // 注意:本对象由宿主栈上分配(showWelcome 里),绝不能 WA_DeleteOnClose,
     // 否则 accept 后 Qt 先删一次、栈析构再删一次 = 双重删除崩溃
-    const bool dark = QSettings().value(QStringLiteral("theme"),
-        QSettings().value(QStringLiteral("theme"), QStringLiteral("light")).toString())
+    const bool dark = AppSettings().value(QStringLiteral("theme"),
+        AppSettings().value(QStringLiteral("theme"), QStringLiteral("light")).toString())
         == QLatin1String("dark");
     // 与主窗口同大同位:盖住整个主界面
     setGeometry(host->frameGeometry());
@@ -131,7 +132,7 @@ void WelcomeOverlay::buildUi()
     m_motto->setPlaceholderText(tr("写一句座右铭,它会留在状态栏(可跳过,最多 19 个字符宽)"));
     m_motto->setAlignment(Qt::AlignHCenter);
     m_motto->setFixedWidth(460);
-    m_motto->setText(QSettings().value(QStringLiteral("motto")).toString());
+    m_motto->setText(AppSettings().value(QStringLiteral("motto")).toString());
     lay->addWidget(m_motto, 0, Qt::AlignHCenter);
     connect(m_motto, &QLineEdit::textChanged, this, [this](const QString &text) {
         if (UiDialogs::mottoWidth(text) > kMottoBudget)
@@ -182,10 +183,10 @@ void WelcomeOverlay::startCelebration()
         return;
     m_celebrating = true;
     // 落库:座右铭(可空)+ 不再显示欢迎页 + 陪伴起点(首次完成欢迎仪式的日期)
-    QSettings().setValue(QStringLiteral("motto"), m_motto->text().trimmed());
-    QSettings().setValue(QStringLiteral("welcomeDone"), true);
-    if (!QSettings().contains(QStringLiteral("welcomeFirstAt")))
-        QSettings().setValue(QStringLiteral("welcomeFirstAt"),
+    AppSettings().setValue(QStringLiteral("motto"), m_motto->text().trimmed());
+    AppSettings().setValue(QStringLiteral("welcomeDone"), true);
+    if (!AppSettings().contains(QStringLiteral("welcomeFirstAt")))
+        AppSettings().setValue(QStringLiteral("welcomeFirstAt"),
                              QDate::currentDate().toString(Qt::ISODate));
     // 切到庆祝形态:欢迎词 + 礼花。欢迎词是固定问候,不拼接座右铭
     // (座右铭属于状态栏,混进问候语很怪 —— 用户反馈)
@@ -264,8 +265,34 @@ void WelcomeOverlay::resizeEvent(QResizeEvent *event)
 
 void WelcomeOverlay::keyPressEvent(QKeyEvent *event)
 {
-    // 欢迎页必须走按钮:屏蔽 Esc,回车交给 default 按钮(进入软件)
-    if (event->key() == Qt::Key_Escape)
+    // Esc = 跳过(与「跳过」按钮同义,仍走落库路径);庆祝动画播放中
+    // Esc/回车直接结束 —— 强制看完 2.6 秒动画不是有效防呆
+    if (event->key() == Qt::Key_Escape) {
+        if (m_celebrating) {
+            m_animTimer.stop();
+            accept();
+        } else {
+            startCelebration();
+        }
         return;
+    }
+    if (m_celebrating && (event->key() == Qt::Key_Return
+                          || event->key() == Qt::Key_Space)) {
+        m_animTimer.stop();
+        accept();
+        return;
+    }
     QDialog::keyPressEvent(event);
+}
+
+void WelcomeOverlay::closeEvent(QCloseEvent *event)
+{
+    // Alt+F4 等同正常完成:走 startCelebration()(自带防重入)才会写入
+    // welcomeDone/座右铭;直接 accept() 什么都没落库,下次启动欢迎页照旧。
+    // 庆祝进行中(按钮路径)则直接放行关闭。
+    event->ignore();
+    if (m_celebrating)
+        accept();
+    else
+        startCelebration();
 }

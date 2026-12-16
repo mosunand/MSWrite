@@ -66,6 +66,7 @@ public:
             QByteArray args;
             QString thoughtSignature;
             bool emptyInput = false;
+            QByteArray unstreamed;  // 工具名未到时缓存参数增量,名字一到立即补发
         };
         QVector<PendingTool> tools_;
         // 网关拆帧容错:解析失败的 SSE 事件原文暂存,与下一条合并重试

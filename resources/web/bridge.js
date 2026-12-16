@@ -4,7 +4,7 @@
  */
 (function () {
     'use strict';
-    var MSW_BRIDGE_VERSION = 173;
+    var MSW_BRIDGE_VERSION = 188;
     window.msbridgeVer = MSW_BRIDGE_VERSION;
     window.mswValue = function () { return vd ? vd.getValue() : ''; }; // 启动校验(C++ 读日志) // 缓存排查:每次改动必须递增
 
@@ -13,6 +13,8 @@
 
     var vd = null;                 // Vditor 实例
     var currentMode = 'ir';
+    var svPlain = false;           // 纯源码(隐藏对照预览)开着
+    var svPlainFrom = 'ir';        // 进入纯源码前的模式(退出时回去)
     var imgSeq = 0;
     var pendingImages = Object.create(null);
     var rev = 0;                   // 文档修订号:每次内容变化自增,保存快照靠它判新旧
@@ -27,11 +29,33 @@
     var lineHeight = typeof initial.lineHeight === 'number' && initial.lineHeight >= 1.0
         ? Math.min(initial.lineHeight, 2.2) : 1.0;   // 正文行距(代码块/公式固定,不随动)
     var showLineNumbers = !!initial.lineNumbers;
-    var mathMode = initial.mathMode === 'mathjax' ? 'mathjax' : 'markdown';
+    // 'dual' renders \(...\)/\[...\] via the MathJax pipeline while Lute keeps
+    // parsing $...$/$$...$$; MathJax renders both families in that mode.
+    var mathMode = ['mathjax', 'dual'].indexOf(initial.mathMode) >= 0 ? initial.mathMode : 'markdown';
     window.msMathMode.setMode(mathMode);
-    var preferLatex = mathMode !== 'mathjax' && !!initial.preferLatex;
+    var preferLatex = mathMode === 'markdown' && !!initial.preferLatex;
     var latexBefore = null, latexTimer = null, applyingLatex = false;
     var docLang = '';              // 本文档默认代码语言:新建块自动带上(仍可手动改)
+    // AI 写入链路:流式/连续 Insert 的确定性落点。Vditor 异步重渲染后
+    // 浏览器选区会被重置(多次 Insert 因此落回文首/旧位置,顺序错乱),
+    // 所以 AI 写入用"内容文本偏移"记账,不再依赖活动光标。
+    var aiChain = { active: false, offset: -1, tail: '', segStart: -1, segLen: 0 };
+    var aiWriting = false;         // 程序化写入期间:输入监听不得打断链路/撤销快照
+    // 流式写入的光标跟随开关:用户在编辑器里点击/按键后置位 —— 写入本身
+    // 走锚点 insRange/insertData(不依赖选区),但不再把用户的光标/阅读
+    // 位置拽到写入点(此前每个 chunk 都劫持一次选区,想边看边等都不行)
+    var aiChainUserMoved = false;
+    document.addEventListener('mousedown', function (e) {
+        if (!aiChain.active) return;
+        var root = editorRoot();
+        if (root && root.contains(e.target)) aiChainUserMoved = true;
+    }, true);
+    document.addEventListener('keydown', function (e) {
+        if (!aiChain.active || e.isComposing) return;
+        if (e.ctrlKey || e.metaKey || e.altKey) return;
+        var root = editorRoot();
+        if (root && root.contains(e.target)) aiChainUserMoved = true;
+    }, true);
     var focusMode = false;
     var typewriter = false;
     var activeBlock = null;
@@ -93,13 +117,14 @@
 
     function editorRoot() {
         // IR 的可编辑区是 .vditor-ir > pre.vditor-reset(contenteditable),
-        // 内容块是 PRE 的直接子级;wysiwyg 同理为 .vditor-wysiwyg 元素
+        // 内容块是 PRE 的直接子级;wysiwyg 同理为 .vditor-wysiwyg 元素;
+        // sv 是 contenteditable 的 pre.vditor-sv
         if (vd && vd.vditor && vd.vditor[currentMode])
             return vd.vditor[currentMode].element;
         return document.querySelector('.vditor-ir pre.vditor-reset')
             || document.querySelector('.vditor-wysiwyg pre.vditor-reset')
             || document.querySelector('.vditor-wysiwyg')
-            || document.querySelector('.vditor-sv textarea');
+            || document.querySelector('.vditor-sv');
     }
 
     // ------------------------------------------------------------------
@@ -152,6 +177,7 @@
     }
 
     function prepareEditorInput(event) {
+        if (aiWriting) return;   // 程序化写入(流式增量/工具插入)不是用户编辑
         var root = editorRoot();
         if (!root || !root.contains(event.target)) return;
         // A real edit ends the load-only suppression window, including IME
@@ -311,7 +337,241 @@
         latexTimer = setTimeout(function () { convertEditedLatexBlock(before); }, 0);
     }, true);
 
-    // 光标所在块(编辑器直接子级)
+    // ── 源码模式删除光标保持器 v3 ───────────────────────────────────
+    // Vditor sv 在每次输入后用 Lute spin 重建行 DOM,光标靠 Caret 占位
+    // 字符回填;占位字符被插进隐藏 marker / 行边界时回填失败,表现为
+    // "删除时光标自动跳到别处"(用户实测:删 *** 分隔线跳到文档其它
+    // 位置、删表格行尾光标回退多字符)。
+    // 方案:删除前记录光标所在【行】的可见全文与列;输入事件结束后
+    // (文档冒泡阶段,晚于 Vditor 的 element 监听器重建)按三种锚找回
+    // 该行并重放光标:①整行文本匹配(行类型转换:hr→段落等)
+    // ②行前缀匹配(删除行内字符后行文本 = 旧行减一字符)
+    // ③光标前文匹配(行内容大改时)。全部失败才交给 Vditor。
+    // 只处理三类删除 + 折叠光标。
+    var svDelKeep = null;
+    function svVisibleState(el) {
+        var wk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, {
+            acceptNode: function (n) {
+                var p = n.parentElement;
+                if (p && p.closest('[data-type="newline"]'))
+                    return NodeFilter.FILTER_REJECT;
+                var st = p && p.getAttribute ? p.getAttribute('style') : null;
+                if (st && /display\s*:\s*none/.test(st))
+                    return NodeFilter.FILTER_REJECT;
+                return NodeFilter.FILTER_ACCEPT;
+            }
+        });
+        var text = '', nodes = [], n;
+        while ((n = wk.nextNode())) {
+            nodes.push({ node: n, start: text.length });
+            text += n.data;
+        }
+        return { text: text, nodes: nodes };
+    }
+    function svRestoreAt(state, off) {
+        for (var i = 0; i < state.nodes.length; ++i) {
+            var item = state.nodes[i];
+            var len = item.node.data.length;
+            if (off <= item.start + len) {
+                var sel = window.getSelection();
+                var r = document.createRange();
+                r.setStart(item.node, Math.max(item.start, off) - item.start);
+                r.collapse(true);
+                sel.removeAllRanges();
+                sel.addRange(r);
+                return true;
+            }
+        }
+        // 落到末尾
+        if (state.nodes.length) {
+            var last = state.nodes[state.nodes.length - 1];
+            var sel2 = window.getSelection();
+            var r2 = document.createRange();
+            r2.setStart(last.node, last.node.data.length);
+            r2.collapse(true);
+            sel2.removeAllRanges();
+            sel2.addRange(r2);
+            return true;
+        }
+        return false;
+    }
+    document.addEventListener('beforeinput', function (e) {
+        svDelKeep = null;
+        if (currentMode !== 'sv' || !vd) return;
+        var t = e.inputType || '';
+        var dir = (t === 'deleteContentBackward' || t === 'deleteByCut') ? 'back'
+            : (t === 'deleteContentForward') ? 'fwd' : null;
+        if (!dir) return;
+        var sel = window.getSelection();
+        if (!sel || !sel.rangeCount || !sel.isCollapsed) return;
+        var el = editorRoot();
+        if (!el || !el.contains(sel.getRangeAt(0).startContainer)) return;
+        var state = svVisibleState(el);
+        // 光标的全局可见偏移
+        var g = -1;
+        for (var i = 0; i < state.nodes.length; ++i) {
+            if (state.nodes[i].node === sel.getRangeAt(0).startContainer) {
+                g = state.nodes[i].start + sel.getRangeAt(0).startOffset;
+                break;
+            }
+        }
+        if (g < 0) return;
+        if (dir === 'back' && g === 0) return;
+        // 光标所在行 = 可见文本中,光标前最后一个换行到下一个换行之间
+        var lineStart = state.text.lastIndexOf('\n', Math.max(0, g - 1)) + 1;
+        if (g === 0) lineStart = 0;
+        var lineEnd = state.text.indexOf('\n', g);
+        if (lineEnd < 0) lineEnd = state.text.length;
+        svDelKeep = {
+            g: g, dir: dir,
+            lineText: state.text.slice(lineStart, lineEnd),
+            col: g - lineStart,
+            lineStart: lineStart,
+            ctx: state.text.slice(Math.max(0, g - 12), g),
+        };
+    }, true);
+    document.addEventListener('input', function () {
+        if (currentMode !== 'sv' || !svDelKeep) return;
+        var keep = svDelKeep; svDelKeep = null;
+        var el = editorRoot();
+        if (!el) return;
+        var state = svVisibleState(el);
+        // 期望的新行文本与光标列
+        var wantLine, wantCol;
+        if (keep.dir === 'back') {
+            wantLine = keep.lineText.slice(0, keep.col - 1) + keep.lineText.slice(keep.col);
+            wantCol = keep.col - 1;
+        } else {
+            wantLine = keep.lineText.slice(0, keep.col) + keep.lineText.slice(keep.col + 1);
+            wantCol = keep.col;
+        }
+        // 行枚举(按 \n 切可见全文;行号 = 全文中第几个 \n 段)
+        var lines = state.text.split('\n');
+        var lineIdx = state.text.slice(0, keep.lineStart).split('\n').length - 1;
+        var restored = false;
+        // ① 整行匹配(行类型转换后文本 = 旧行减一字符)
+        if (lines[lineIdx] === wantLine) restored = true;
+        // ② 行前缀匹配:删除后行文本以"旧行前缀(不含被删字符)"开头
+        //    且行号一致(拆段后行号可能漂移,允许 ±1)
+        if (!restored) {
+            var prefix = keep.dir === 'back'
+                ? keep.lineText.slice(0, Math.max(0, keep.col - 1))
+                : keep.lineText.slice(0, keep.col);
+            for (var d = 0; d <= 1 && !restored; ++d) {
+                var li = lineIdx + (d === 0 ? 0 : 1) - (d === 0 ? 0 : 0);
+                li = lineIdx + d;
+                if (li >= 0 && li < lines.length && lines[li] === prefix)
+                    restored = true;
+            }
+            if (!restored && prefix.length > 0) {
+                for (var li2 = Math.max(0, lineIdx - 1); li2 <= Math.min(lines.length - 1, lineIdx + 1) && !restored; ++li2)
+                    if (lines[li2].indexOf(prefix) === 0) restored = true;
+            }
+        }
+        // ③ 光标前文匹配(行内容大改时按 12 字符前文重锚)
+        if (!restored && keep.ctx.length > 0) {
+            var idx = state.text.indexOf(keep.ctx);
+            if (idx >= 0) {
+                var g2 = idx + keep.ctx.length;
+                if (svRestoreAt(state, keep.dir === 'back' ? g2 : g2)) restored = true;
+            }
+        }
+        if (!restored) return;   // 全部失败:交给 Vditor
+        // 重放光标:定位到第 lineIdx 行的 wantCol 列
+        var lineStartOff = 0;
+        var ls = state.text.split('\n');
+        for (var li3 = 0; li3 < lineIdx && li3 < ls.length; ++li3)
+            lineStartOff += ls[li3].length + 1;
+        var col = Math.min(wantCol, (ls[lineIdx] || '').length);
+        svRestoreAt(state, lineStartOff + col);
+    }, false);   // 冒泡:必须晚于 Vditor 的 element 监听器(重建完成后纠正)
+
+    // ── Lute.SpinVditorSVDOM 空行保持包装 ─────────────────────────────
+    // 根因:Lute spin 把 ≥3 的顶层连续换行一律压成 2 个 newline span
+    // (最多 1 个空行),Vditor sv 每次输入都经它重排 —— 用户连按回车
+    // 建的空行全被吞("最多给我空一行")。
+    // 方案:包装 Lute.New,实例的 SpinVditorSVDOM 改走 wrapSpin:行级
+    // 扫描顶层换行 run(排除围栏/数学/YAML 内部),按需把 md 拆块独立
+    // spin、剥块尾终止符、按原始 \n 数缝合 newline span;行首 run 与纯
+    // 空白输入同样保留(Vditor 按块重旋的产物依赖它)。无长 run 时直通
+    // 原函数,行为零变化。sv 的 getValue 取 textContent(隐藏 \n 计入),
+    // span 数即 markdown 的 \n 数,保存值随之正确。
+    (function () {
+        var NL_HTML = '<span data-type="newline"><br /><span style="display: none">\n</span></span>';
+        function topRuns(md) {
+            var lines = md.split('\n');
+            var runs = [];
+            var inFence = false, fenceMark = '', inMath = false, inYaml = false;
+            var yamlChecked = false, seenContent = false;
+            for (var i = 0; i < lines.length; ++i) {
+                var t = lines[i], s = t.trim();
+                if (!yamlChecked) {
+                    yamlChecked = true;
+                    if (s === '---') { inYaml = true; continue; }
+                }
+                if (inYaml) { if (s === '---' || s === '...') inYaml = false; continue; }
+                if (inFence) {
+                    if (new RegExp('^\\s{0,3}' + fenceMark + '{3,}\\s*$').test(t)) inFence = false;
+                    continue;
+                }
+                if (inMath) { if (s.indexOf('$$') === 0) inMath = false; continue; }
+                var fm = /^\s{0,3}(`{3,}|~{3,})/.exec(t);
+                if (fm) { inFence = true; fenceMark = fm[1].charAt(0); continue; }
+                if (s.indexOf('$$') === 0) { inMath = true; continue; }
+                if (s !== '') { seenContent = true; continue; }
+                var k = 1;
+                while (i + k < lines.length && lines[i + k].trim() === '') ++k;
+                var hasAfter = false;
+                for (var j = i + k; j < lines.length; ++j) {
+                    if (lines[j].trim() !== '') { hasAfter = true; break; }
+                }
+                if (hasAfter) {
+                    // 内部 run 的 \n 数 = 空行数+1(含前一行行尾 \n);前导 = 空行数。
+                    // 内部仅处理 K≥3(native 已保 1/2,拆分会破坏列表延续)
+                    var kn = seenContent ? k + 1 : k;
+                    if (kn >= (seenContent ? 3 : 1))
+                        runs.push({ at: i, lines: k, k: kn });
+                }
+                i += k - 1;
+            }
+            return runs;
+        }
+        function stripTerm(s) {
+            for (var n = 0; n < 2; ++n) {
+                if (s.endsWith(NL_HTML)) s = s.slice(0, -NL_HTML.length);
+            }
+            return s;
+        }
+        function wrapSpin(realSpin, md) {
+            if (!md) return realSpin(md);
+            if (md.trim() === '') return NL_HTML.repeat(md.split('\n').length - 1);
+            var runs = topRuns(md);
+            if (!runs.length) return realSpin(md);
+            var lines = md.split('\n');
+            var out = '', prev = 0;
+            for (var r = 0; r < runs.length; ++r) {
+                var run = runs[r];
+                var chunk = lines.slice(prev, run.at).join('\n');
+                if (chunk !== '') out += stripTerm(realSpin(chunk));
+                out += NL_HTML.repeat(run.k);
+                prev = run.at + run.lines;
+            }
+            var tail = lines.slice(prev).join('\n');
+            if (tail !== '') out += realSpin(tail);   // 末块保留终止符
+            return out;
+        }
+        var origNew = window.Lute && window.Lute.New;
+        if (!origNew) return;
+        window.Lute.New = function () {
+            var inst = origNew.apply(this, arguments);
+            if (inst && typeof inst.SpinVditorSVDOM === 'function' && !inst.__msSpinWrapped) {
+                var realSpin = inst.SpinVditorSVDOM;
+                inst.SpinVditorSVDOM = function (md) { return wrapSpin(realSpin, md); };
+                inst.__msSpinWrapped = true;
+            }
+            return inst;
+        };
+    })();
     function caretBlock() {
         var sel = window.getSelection();
         if (!sel || !sel.rangeCount) return null;
@@ -346,6 +606,179 @@
         var block = node.nodeType === 3 ? node.parentElement : node;
         while (block && block.parentElement !== root) block = block.parentElement;
         return (block && block.parentElement === root) ? block : null;
+    }
+
+    // 根锚点规整(粘贴/插入跳位的治本):光标游离在块之间(startContainer
+    // 是编辑器根或块间文本节点)时,Vditor 的多块插入会落到"所在块 afterend"
+    // 甚至全文末尾(oC 对 getTopBlock 失败一律 beforeend),随后 rerender 的
+    // 合成 input 在根锚点下退化为整篇重解析,还会吞掉空段 —— 表现为粘贴
+    // 表格/图片/公式后内容跳位、空行坍缩。这里把光标先落回真实块:
+    // 优先前一块末尾(多块内容将插在其 afterend = 恰在光标处),
+    // 没有前块则落到后一块开头。已在块内的光标原样保留。
+    function normalizePasteCaret() {
+        if (currentMode !== 'ir' || !vd) return;
+        var root = editorRoot();
+        if (!root) return;
+        var sel = window.getSelection();
+        if (!sel || !sel.rangeCount) return;
+        var r = sel.getRangeAt(0);
+        if (!r.collapsed) return;
+        var node = r.startContainer;
+        var stray = node === root;
+        if (!stray && node.nodeType === 3 && node.parentElement === root) stray = true;
+        if (!stray) return;
+        var kids = root.children;
+        if (!kids.length) return;
+        // 锚点之后的第一个真实块
+        var at = node === root && r.startOffset < node.childNodes.length
+            ? node.childNodes[r.startOffset] : null;
+        var nxt = at;
+        while (nxt && !(nxt.nodeType === 1 && nxt.parentElement === root)) nxt = nxt.nextSibling;
+        // 回溯起点:锚点是游离文本节点时从它自己开始(否则永远从文末找起,
+        // 把光标甩到全文末尾 —— 正是本函数要治的病)
+        var prev = null;
+        var p = at || (node.nodeType === 3 && node.parentElement === root ? node : root.lastChild);
+        while (p) {
+            if (p.nodeType === 1 && p.parentElement === root) { prev = p; break; }
+            p = p.previousSibling;
+        }
+        var rng = document.createRange();
+        if (prev) { rng.selectNodeContents(prev); rng.collapse(false); }
+        else if (nxt) { rng.setStart(nxt, 0); rng.collapse(true); }
+        else return;
+        sel.removeAllRanges();
+        sel.addRange(rng);
+    }
+
+    // 粘贴块级内容(表格/多段/图片)后的空行收敛:Vditor 插入块级片段时会在
+    // 光标块后留下一个"拆段空段",与光标原在的空段叠出 1-2 个空行
+    // (用户:粘贴表格自动多出 1-2 行)。规则:删光标块之后紧跟的空段;
+    // 光标块自身也是空段(粘贴在空行上)时连它一起删 —— 表格落到原空行
+    // 位置,与 Typora 一致。只动锚点紧邻的块,不碰文档其余空行。
+    function collapsePasteBlanks(anchor) {
+        if (currentMode !== 'ir' || !anchor || !anchor.isConnected) return;
+        const next = anchor.nextElementSibling;
+        if (next && isBlankPara(next)) next.remove();
+        if (isBlankPara(anchor)) anchor.remove();
+        // 删除节点后选区可能塌陷成游离根锚点(正是 normalizePasteCaret
+        // 要治的病)—— 收敛完立刻归位
+        normalizePasteCaret();
+    }
+
+    // 块级内容判定:渲染后会产生多个顶层块的内容(段落分隔/表格/列表/
+    // 标题/围栏/公式)。纯软换行文本不是块级,不参与空行收敛 —— 否则会
+    // 误删用户原有的空行
+    function isBlockPaste(md) {
+        return /\n\s*\n/.test(md)
+            || /^\s*(?:[-+*]\s|\d+[.)]\s|>|#{1,6}\s|```|~~~|\||\$\$|!\[)/.test(md);
+    }
+
+    // ---------- 空行保护 ----------
+    // 实测(lute.min.js):Md2VditorIRDOM('a\n\n\n\nb') 输出 0 个空段;整篇
+    // SpinVditorIRDOM 连 <br> 形态与裸 \u200b 空段也一并吞掉;唯一稳定形态是
+    // <p data-block="0">\u200b<wbr></p>;而 VditorIRDOM2Md(getValue) 始终保留空行。
+    // 所以空行信息以 markdown 为准:任何 md→DOM 全文重建(setValue/setContent)
+    // 之后按原布局回插;DOM→DOM 重建(applyMathView)用 DOM 快照回插。
+    // 序列化映射(实测):K 个空段 ⇔ K+1 个空行 → 回插数 = 空行数 − 1。
+    function isBlankPara(el) {
+        return !!el && el.nodeType === 1 && el.tagName === 'P' && el.getAttribute('data-block') === '0'
+            && !el.querySelector('img,svg,video,audio,iframe,input,pre,code,span[data-type],div[data-type]')
+            && !((el.textContent || '').replace(/\u200b/g, '').trim());
+    }
+    function blankParaNode() {
+        var p = document.createElement('p');
+        p.setAttribute('data-block', '0');
+        p.appendChild(document.createTextNode('\u200b'));
+        p.appendChild(document.createElement('wbr'));
+        return p;
+    }
+    // DOM 布局快照:marks[i] = 第 i 个非空块前已有的空段数,trailing = 文末空段数
+    function captureBlankLayout() {
+        var root = editorRoot();
+        if (!root) return null;
+        var marks = [], pending = 0, trailing = 0;
+        Array.prototype.forEach.call(root.children, function (el) {
+            if (isBlankPara(el)) { pending++; trailing++; }
+            else { marks.push(pending); pending = 0; trailing = 0; }   // trailing 只数文末连续空段
+        });
+        return { marks: marks, trailing: trailing };
+    }
+    // DOM→DOM 重建(applyMathView)后按快照回插
+    function rebuildBlanksByPattern(pat) {
+        if (!pat) return;
+        var root = editorRoot();
+        if (!root) return;
+        var solids = [];
+        Array.prototype.forEach.call(root.children, function (el) {
+            if (!isBlankPara(el)) solids.push(el);
+        });
+        var i, k;
+        for (i = 0; i < solids.length && i < pat.marks.length; i++)
+            for (k = 0; k < pat.marks[i]; k++) solids[i].parentNode.insertBefore(blankParaNode(), solids[i]);
+        for (k = 0; k < pat.trailing; k++) root.appendChild(blankParaNode());
+    }
+    // md→DOM 重建后按 markdown 空行布局回插。规则:围栏与 front matter 内的
+    // 空行不算;松散列表/引用(条目间被空行隔开)仍是同一个 DOM 块,不算;
+    // 文字下的 --- / ===(setext)属于上一块;表格行是同块延续。
+    function blankPatternFromMarkdown(md) {
+        var lines = String(md == null ? '' : md).replace(/\r\n?/g, '\n').split('\n');
+        // getValue 以 \n 结尾:最后一个空元素是换行符的产物,不是空行。
+        // 不剥掉它,每次保存都会在文末多插一个空段
+        if (lines.length > 1 && lines[lines.length - 1] === '')
+            lines.pop();
+        var marks = [], pending = 0, open = false, prevList = false, prevQuote = false;
+        var i = 0;
+        // front matter:首行 --- 到闭合 ---(含)算一个块
+        if (/^---[ \t]*$/.test(lines[0] || '')) {
+            marks.push(0);
+            i = 1;
+            while (i < lines.length && !/^---[ \t]*$/.test(lines[i])) i++;
+            if (i < lines.length) i++;
+        }
+        var inFence = false, fenceCh = '';
+        for (; i < lines.length; i++) {
+            var ln = lines[i];
+            if (inFence) {
+                if (new RegExp('^\\s*' + fenceCh + '{3,}[ \\t]*$').test(ln)) { inFence = false; open = false; }
+                continue;
+            }
+            var fo = /^\s*(`{3,}|~{3,})/.exec(ln);
+            if (fo) {
+                marks.push(pending); pending = 0;
+                inFence = true; fenceCh = fo[1].charAt(0);
+                open = true; prevList = false; prevQuote = false;
+                continue;
+            }
+            if (!ln.trim()) { pending++; continue; }
+            var isList = /^\s*(?:[-+*]|\d{1,9}[.)])\s/.test(ln);
+            var isQuote = /^\s*>/.test(ln);
+            if (open && pending === 0) {
+                // 同块延续:软换行段落/表格行/setext 下划线/连续列表条目
+            } else if (open && pending > 0) {
+                if (isList && prevList) { pending = 0; prevList = true; continue; }    // 松散列表
+                if (isQuote && prevQuote) { pending = 0; prevQuote = true; continue; } // 松散引用
+                marks.push(pending); pending = 0;
+            } else {
+                marks.push(pending); pending = 0;
+            }
+            open = true; prevList = isList; prevQuote = isQuote;
+        }
+        return { marks: marks, trailing: pending };
+    }
+    // 按 markdown 空行布局回插(setContent/初始加载/repairLatex/replaceAll 用)
+    function restoreBlanksFromMarkdown(md) {
+        var root = editorRoot();
+        if (!root) return;
+        var pat = blankPatternFromMarkdown(md);
+        var solids = [];
+        Array.prototype.forEach.call(root.children, function (el) {
+            if (!isBlankPara(el)) solids.push(el);
+        });
+        var i, k;
+        for (i = 0; i < solids.length && i < pat.marks.length; i++)
+            for (k = 0; k < Math.max(0, pat.marks[i] - 1); k++)
+                solids[i].parentNode.insertBefore(blankParaNode(), solids[i]);
+        for (k = 0; k < Math.max(0, pat.trailing - 1); k++) root.appendChild(blankParaNode());
     }
 
     function placeCaretInBlock(block, atEnd) {
@@ -387,6 +820,702 @@
             sel.addRange(rng);
             return true;
         } catch (e) { return false; }
+    }
+
+    // ------------------------------------------------------------------
+    // AI 写入链路记账:把"落点"记成编辑器内容文本里的字符偏移。
+    // 只统计真实正文文本节点(跳过 KaTeX/图表预览副本、行号覆盖层、
+    // 宿主注入的 UI 节点),这样渲染副作用不会污染偏移。
+    // ------------------------------------------------------------------
+    function isContentTextNode(node) {
+        var p = node.parentElement;
+        while (p) {
+            if (p.classList) {
+                if (p.classList.contains('vditor-ir__preview')) return false;
+                if (p.classList.contains('ms-gutter-layer')) return false;
+                if (p.classList.contains('ms-hi-col')) return false;
+            }
+            if (p.hasAttribute && p.hasAttribute('data-ms-ui')) return false;
+            if (p.tagName === 'SCRIPT' || p.tagName === 'STYLE') return false;
+            p = p.parentElement;
+        }
+        return true;
+    }
+    function contentWalker(root) {
+        return document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+            acceptNode: function (n) {
+                return isContentTextNode(n) ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_REJECT;
+            }
+        });
+    }
+    function contentOffsetOfPoint(container, offset) {
+        var root = editorRoot();
+        if (!root || !root.contains(container)) return -1;
+        var acc = 0, node, w = contentWalker(root);
+        while ((node = w.nextNode())) {
+            if (node === container)
+                return acc + Math.max(0, Math.min(offset, node.textContent.length));
+            acc += node.textContent.length;
+        }
+        return -1;
+    }
+    function contentOffsetAtCaret() {
+        var sel = window.getSelection();
+        if (!sel || !sel.rangeCount || !sel.isCollapsed) return -1;
+        var r = sel.getRangeAt(0);
+        var root = editorRoot();
+        if (!root || !root.contains(r.startContainer)) return -1;
+        // 光标常落在元素容器(<p> 的第 N 个子节点)而不是文本节点:
+        // contentOffsetOfPoint 只认文本容器会返回 -1。这里用 Range 比较
+        // 精确换算,空段落里的光标也能拿到正确的内容偏移
+        var caret = document.createRange();
+        caret.setStart(r.startContainer, r.startOffset);
+        caret.collapse(true);
+        var acc = 0, node, w = contentWalker(root);
+        while ((node = w.nextNode())) {
+            var end = document.createRange();
+            end.setStart(node, node.textContent.length);
+            end.collapse(true);
+            if (caret.compareBoundaryPoints(Range.START_TO_START, end) >= 0) {
+                acc += node.textContent.length;
+                continue;
+            }
+            var start = document.createRange();
+            start.setStart(node, 0);
+            start.collapse(true);
+            if (caret.compareBoundaryPoints(Range.START_TO_START, start) <= 0)
+                break;
+            var pre = document.createRange();
+            pre.setStart(node, 0);
+            try { pre.setEnd(r.startContainer, r.startOffset); } catch (eP) { break; }
+            return acc + pre.toString().length;
+        }
+        return acc;
+    }
+    function contentLength(root) {
+        var acc = 0, node, w = contentWalker(root);
+        while ((node = w.nextNode())) acc += node.textContent.length;
+        return acc;
+    }
+    function contentSlice(start, end) {
+        if (start < 0 || end < start) return '';
+        var root = editorRoot();
+        if (!root) return '';
+        var acc = 0, node, out = '', w = contentWalker(root);
+        while ((node = w.nextNode())) {
+            var len = node.textContent.length;
+            var s = Math.max(0, start - acc), e = Math.min(len, end - acc);
+            if (e > s) out += node.textContent.slice(s, e);
+            acc += len;
+            if (acc >= end) break;
+        }
+        return out;
+    }
+    // Markdown 标记/空白归一化后缀:表格的 DOM textContent 不含 |、-
+    // 和换行,拿原始 Markdown 尾巴永远匹配不上(段尾定位会退回不可信的
+    // 光标,下一段被插到表格前面)。两边都归一化后再比对。
+    function contentProbeSuffix(text) {
+        return String(text || '')
+            .replace(/[\s|>*_`#~\-:]+/g, '')
+            .slice(-48);
+    }
+    // 流式缓冲的最后一条非空行是表格行 → 表格还在写,暂不重绘
+    function bufferedEndsInTable(md) {
+        var lines = String(md || '').split('\n');
+        for (var i = lines.length - 1; i >= 0; --i) {
+            var t = lines[i].trim();
+            if (!t) continue;
+            return t.charAt(0) === '|';
+        }
+        return false;
+    }
+    function contentRangeBetween(start, end) {
+        var root = editorRoot();
+        if (!root || start < 0 || end < start) return null;
+        var acc = 0, node, w = contentWalker(root), first = null;
+        while ((node = w.nextNode())) {
+            var len = node.textContent.length;
+            if (!first && start <= acc + len)
+                first = [node, Math.max(0, start - acc)];
+            if (end <= acc + len) {
+                var r = document.createRange();
+                r.setStart(first ? first[0] : node, first ? first[1] : 0);
+                r.setEnd(node, Math.max(0, Math.min(len, end - acc)));
+                return r;
+            }
+            acc += len;
+        }
+        return null;
+    }
+    function placeCaretAtContentOffset(offset) {
+        var root = editorRoot();
+        if (!root) return false;
+        var acc = 0, node, last = null, w = contentWalker(root);
+        while ((node = w.nextNode())) {
+            var len = node.textContent.length;
+            if (offset <= acc + len) {
+                var r = document.createRange();
+                r.setStart(node, Math.max(0, Math.min(len, offset - acc)));
+                r.collapse(true);
+                var s = window.getSelection();
+                s.removeAllRanges(); s.addRange(r);
+                return true;
+            }
+            last = node; acc += len;
+        }
+        if (last) {
+            var r2 = document.createRange();
+            r2.setStart(last, last.textContent.length); r2.collapse(true);
+            var s2 = window.getSelection();
+            s2.removeAllRanges(); s2.addRange(r2);
+            return true;
+        }
+        return false;
+    }
+    // 解析链路当前落点:锚点偏移 + 尾巴校验。用户中途编辑让偏移漂移时,
+    // 在附近回找上次写入的尾巴并纠正,保证下一次写入仍紧接上次内容。
+    function aiChainResolve() {
+        var root = editorRoot();
+        if (!root) return -1;
+        var total = contentLength(root);
+        var pos = Math.max(0, Math.min(aiChain.offset, total));
+        var tail = aiChain.tail;
+        if (tail) {
+            if (contentSlice(pos - tail.length, pos) !== tail) {
+                var span = 8192;
+                var lo = Math.max(0, pos - span);
+                var near = contentSlice(lo, Math.min(total, pos + span));
+                var at = near.lastIndexOf(tail);
+                if (at >= 0) pos = lo + at + tail.length;
+            }
+        }
+        aiChain.offset = pos;
+        return pos;
+    }
+    function aiChainPlaceCaret() {
+        var pos = aiChainResolve();
+        if (pos < 0) return false;
+        aiWriting = true;
+        var ok = placeCaretAtContentOffset(pos);
+        aiWriting = false;
+        return ok;
+    }
+    // IR spin 会新增/重组 marker 节点(标题的 "# " 变 marker span,
+    // 空文档占位段被吸收),纯算术记账会漂移 1~3 字。写入后用插入文本的
+    // 非空白尾巴在 DOM 真值里回找,把 offset 校正到真实位置。
+    // 尾巴必须去掉尾部空白:换行在 IR DOM 里不是文本节点
+    function aiChainCorrectAfter(text) {
+        if (!aiChain.active || !text) return;
+        aiChain.tail = String(text).replace(/\s+$/, '').slice(-64);
+        if (!aiChain.tail) return;
+        var corrected = aiChainResolve();
+        if (corrected >= 0) {
+            aiChain.offset = corrected;
+            aiChain.segLen = Math.max(0, aiChain.offset - aiChain.segStart);
+        }
+    }
+
+    // 在内容偏移 off 所在的顶层块之后,确保有一个可写的空段落
+    function aiChainTailAtOffset(off) {
+        var root = editorRoot();
+        if (!root) return null;
+        var pos = Math.max(0, Math.min(off, contentLength(root)));
+        var block = null, acc = 0, node, w = contentWalker(root);
+        while ((node = w.nextNode())) {
+            var len = node.textContent.length;
+            if (pos <= acc + len) {
+                block = node.parentElement ? node.parentElement.closest('[data-block]') : null;
+                break;
+            }
+            acc += len;
+        }
+        if (!block) block = root.lastElementChild;
+        while (block && block.parentElement !== root) block = block.parentElement;
+        return aiChainEnsureTail(block);
+    }
+
+    // 顶层块的"块尾内容偏移":块内最后一个内容文本节点结束处的全局偏移。
+    // 与 contentSlice/contentRangeBetween 使用同一套文本节点记账,可直接
+    // 当删除区间的右端点。块按文档序连续,遇到块外节点即停。
+    function contentOffsetOfBlockEnd(block) {
+        var root = editorRoot();
+        if (!root || !block) return -1;
+        var acc = 0, lastEnd = -1, inside = false, node, w = contentWalker(root);
+        while ((node = w.nextNode())) {
+            if (block.contains(node)) {
+                inside = true;
+                lastEnd = acc + node.textContent.length;
+            } else if (inside) {
+                break;
+            }
+            acc += node.textContent.length;
+        }
+        return lastEnd;
+    }
+
+    // insertMD 之后光标停在刚插入的块内部(标题/段落文末):下一段
+    // insertMD 会并进同一个块。这里在该块之后补一个可写空段落并把
+    // 光标放进去,作为下一段的续写落点。
+    function aiChainEnsureTail(block) {
+        var eroot = editorRoot();
+        if (!eroot) return null;
+        var p = null;
+        if (block && block.parentElement === eroot) {
+            var nxt = block.nextElementSibling;
+            if (nxt && nxt.tagName === 'P' && !(nxt.textContent || '').trim()) p = nxt;
+            if (!p) {
+                p = document.createElement('p');
+                p.setAttribute('data-block', '0');
+                p.setAttribute('data-ai-tail', '1');
+                p.appendChild(document.createElement('br'));
+                block.after(p);
+            }
+        } else {
+            var last = eroot.lastElementChild;
+            if (last && last.tagName === 'P' && !(last.textContent || '').trim()) {
+                p = last;
+            } else {
+                p = document.createElement('p');
+                p.setAttribute('data-block', '0');
+                p.setAttribute('data-ai-tail', '1');
+                p.appendChild(document.createElement('br'));
+                eroot.appendChild(p);
+            }
+        }
+        var r = document.createRange();
+        r.selectNodeContents(p);
+        r.collapse(false);
+        var sel = window.getSelection();
+        sel.removeAllRanges();
+        sel.addRange(r);
+        if (vd) { try { vd.focus({ preventScroll: true }); } catch (eT) {} }
+        return p;
+    }
+
+    // 写入一段后推进锚点(segStart/segLen 供结束时整段修复)
+    function aiChainAdvance(startPos, text) {
+        if (!aiChain.active) return;
+        var start = Math.max(0, startPos);
+        aiChain.offset = start + text.length;
+        aiChain.segStart = start;
+        aiChain.segLen = text.length;
+        aiChain.tail = (aiChain.tail + text).slice(-64);
+    }
+    // DOM 真值版推进:按"插入点之后的内容长度不变量"反推真实落点。
+    // insertMD/IR 解析会吸收 markdown 标记(\n 变块边界、** 变粗体),
+    // 按 src.length 记账会让锚点漂移 —— AI 写入顺序错乱的根源之一
+    function aiChainAdvanceDom(startPos, lenBefore) {
+        if (!aiChain.active || lenBefore < 0) return;
+        var start = Math.max(0, startPos);
+        var afterLen = lenBefore - start;   // 插入点之后的内容(不变量)
+        aiChain.offset = Math.max(start, contentLength(editorRoot()) - afterLen);
+        // segStart 属于【整段】Insert 调用(段边界由 aiWriteSegment 重置),
+        // 绝不能被单个 chunk 的插入位置覆盖 —— 否则段末整段修复只能覆盖
+        // 最后一个 chunk,前面的流式内容会原样留在文档里造成双份
+        if (aiChain.segStart < 0) aiChain.segStart = start;
+        aiChain.segLen = Math.max(0, aiChain.offset - aiChain.segStart);
+        aiChain.tail = contentSlice(Math.max(0, aiChain.offset - 64), aiChain.offset);
+    }
+    function aiChainReset() {
+        aiChain = { active: false, offset: -1, tail: '', segStart: -1, segLen: 0 };
+    }
+    // AI 段落重绘插入的顶层块(hr/表格/代码块/公式块等没有可删文本的
+    // 结构块,文本范围删除删不掉它们)。每次重绘前整体移除上一拍的块,
+    // 否则每个 chunk 都会叠一条 --- / 一张空表,末尾一片"渲染错乱"。
+    function aiChainDropSegBlocks() {
+        var blocks = aiChain.segBlocks || [];
+        var root = editorRoot();
+        for (var i = 0; i < blocks.length; ++i) {
+            var b = blocks[i];
+            if (b && b.isConnected && (!root || b.parentElement === root)) b.remove();
+        }
+        aiChain.segBlocks = [];
+    }
+    function aiChainSnapshotBlocks() {
+        var set = new Set();
+        var root = editorRoot();
+        if (root) for (var i = 0; i < root.children.length; ++i) set.add(root.children[i]);
+        return set;
+    }
+    function aiChainTakeNewBlocks(before) {
+        var out = [];
+        var root = editorRoot();
+        if (!root) return out;
+        for (var i = 0; i < root.children.length; ++i)
+            if (!before || !before.has(root.children[i])) out.push(root.children[i]);
+        return out;
+    }
+    // rerender 之后 Vditor 可能补出占位块(空标题/空段落)。它们不在
+    // 早先采集的 segBlocks 里,下一拍整段重绘时删不掉 —— 占位块留在原位,
+    // 后续内容被插进占位块内部,正文就出现游离字符/错位行。按"本段首块
+    // 到下一个旧块"重新采集,把占位块一并纳入,下一拍整体移除。
+    function aiChainRefreshSegBlocks(before) {
+        var root = editorRoot();
+        var old = aiChain.segBlocks || [];
+        if (!root || !old.length) return;
+        var arr = Array.prototype.slice.call(root.children);
+        var firstIdx = -1, lastIdx = -1;
+        for (var i = 0; i < old.length; ++i) {
+            var at = arr.indexOf(old[i]);
+            if (at < 0) continue;
+            if (firstIdx < 0 || at < firstIdx) firstIdx = at;
+            if (at > lastIdx) lastIdx = at;
+        }
+        if (firstIdx < 0) return;   // 本段块已被重建,放弃(宁可不动)
+        var out = [];
+        for (var j = firstIdx; j < arr.length; ++j) {
+            var b = arr[j];
+            if (j <= lastIdx || !before || !before.has(b)) out.push(b);
+            else break;             // 遇到本段之前的旧内容即停
+        }
+        aiChain.segBlocks = out;
+    }
+    // insertMD 会顺带生成占位块:空段落、只有 marker 的空标题(含
+    // wbr/br 但没有任何正文)。每次流式重绘都会再生成 —— 多个 AI 段落
+    // 之间就出现大段空白。只清"本次插入新增块"里的空块,不碰用户原有内容。
+    function aiChainBlockIsEmpty(b) {
+        if (!b || !b.isConnected) return false;
+        var tag = b.tagName;
+        if (tag === 'TABLE' || tag === 'HR' || tag === 'PRE' ||
+            tag === 'UL' || tag === 'OL' || tag === 'BLOCKQUOTE' || tag === 'DIV')
+            return false;
+        var clone = b.cloneNode(true);
+        var junk = clone.querySelectorAll(
+            '[class*="vditor-ir__marker"], wbr, br, .vditor-ir__preview');
+        for (var j = 0; j < junk.length; ++j) junk[j].remove();
+        return !(clone.textContent || '').replace(/[\u200b\s]/g, '');
+    }
+    function aiChainCleanEmptyBlocks(blocks) {
+        if (!blocks || !blocks.length) return blocks;
+        var out = [];
+        for (var bi = 0; bi < blocks.length; ++bi) {
+            var b = blocks[bi];
+            if (!b || !b.isConnected) continue;
+            if (aiChainBlockIsEmpty(b)) { b.remove(); continue; }
+            out.push(b);
+        }
+        return out;
+    }
+    // insertMD/rrerender 之后 Vditor 可能在本段末尾再补占位空块(空的
+    // H2/P)。按本段块的 DOM 位置清掉段内与段尾紧邻的空块;DOM 被重建
+    // (引用全断)时放弃,宁可留空白也不误删。
+    function aiChainCleanAroundBlocks(blocks) {
+        var root = editorRoot();
+        if (!root) return blocks || [];
+        blocks = blocks || [];
+        var arr = Array.prototype.slice.call(root.children);
+        var first = -1, last = -1;
+        for (var i = 0; i < blocks.length; ++i) {
+            var at = arr.indexOf(blocks[i]);
+            if (at < 0) continue;
+            if (first < 0 || at < first) first = at;
+            if (at > last) last = at;
+        }
+        if (first < 0) return blocks.filter(function (x) { return x && x.isConnected; });
+        var doomed = [];
+        // 段内空块一定是 insertMD 的占位产物(md 本身不产生空段落)
+        for (var k = first; k <= last; ++k)
+            if (aiChainBlockIsEmpty(arr[k])) doomed.push(arr[k]);
+        // 段尾之后只清"空标题"占位(Vditor 会按上一块类型补一个空标题);
+        // 空段落可能是用户自己的空行,不碰
+        for (var n = last + 1; n < arr.length && n <= last + 4; ++n) {
+            var nb = arr[n];
+            if (!nb) break;
+            if (nb.hasAttribute && nb.hasAttribute('data-ai-tail')) continue;
+            if (aiChainBlockIsEmpty(nb) && /^H[1-6]$/.test(nb.tagName)) {
+                doomed.push(nb);
+                continue;
+            }
+            break;
+        }
+        for (var d = 0; d < doomed.length; ++d) doomed[d].remove();
+        return blocks.filter(function (x) { return x && x.isConnected; });
+    }
+    // 所有已写段(含已定稿段)一起清一次:异步 input spin 补出来的空标题
+    // 在段渲染当下还不存在,轮末统一收掉
+    function aiChainCleanAllWritten() {
+        var done = aiChain.doneSegments || [];
+        for (var i = 0; i < done.length; ++i)
+            done[i].blocks = aiChainCleanAroundBlocks(done[i].blocks || []);
+        aiChain.segBlocks = aiChainCleanAroundBlocks(aiChain.segBlocks || []);
+    }
+    // 全文空块清扫:空标题一律是 Vditor 占位产物;连续空段落收成一个;
+    // 紧贴表格/代码块/分隔线的空段落是占位符。正常 Markdown 多空行
+    // 不影响渲染,清理只改变编辑区观感,不改变语义。
+    function aiSweepEmptyBlocks() {
+        var root = editorRoot();
+        if (!root) return;
+        var kids = Array.prototype.slice.call(root.children);
+        var sel = window.getSelection();
+        var anchorNode = sel && sel.anchorNode;
+        var prevEmpty = false;
+        for (var i = 0; i < kids.length; ++i) {
+            var b = kids[i];
+            if (!b || !b.isConnected) continue;
+            // 光标所在块不删,避免清占位把用户正在输入的位置抽走
+            if (anchorNode && b.contains(anchorNode)) { prevEmpty = false; continue; }
+            var empty = aiChainBlockIsEmpty(b);
+            if (!empty) { prevEmpty = false; continue; }
+            var tag = b.tagName;
+            var next = b.nextElementSibling;
+            var nextTag = next ? next.tagName : '';
+            if (/^H[1-6]$/.test(tag)
+                || prevEmpty
+                || nextTag === 'TABLE' || nextTag === 'PRE' || nextTag === 'HR') {
+                b.remove();
+                continue;
+            }
+            prevEmpty = true;
+        }
+    }
+    // Vditor 的 input 后处理有 800ms undoDelay,占位空标题/空段落往往在
+    // 收尾之后才补出来,单次定时清不干净。登记本轮各段块引用,页面级
+    // 低频巡检持续清 8 秒(块断连/到期自动移除),不影响用户输入。
+    var aiCleanupGroups = [];
+    function aiScheduleEmptyCleanup(groups) {
+        if (!groups || !groups.length) return;
+        for (var i = 0; i < groups.length; ++i) {
+            if (groups[i] && groups[i].length)
+                aiCleanupGroups.push({ blocks: groups[i].slice(), until: Date.now() + 8000 });
+        }
+    }
+    setInterval(function () {
+        if (!aiCleanupGroups.length || aiChain.active) return;   // 写入期间不能动 DOM:偏移记账依赖块内 marker 文本
+        var now = Date.now();
+        for (var i = aiCleanupGroups.length - 1; i >= 0; --i) {
+            var g = aiCleanupGroups[i];
+            try { g.blocks = aiChainCleanAroundBlocks(g.blocks || []); }
+            catch (e) { g.blocks = []; }
+            if (!g.blocks.length || now > g.until) aiCleanupGroups.splice(i, 1);
+        }
+    }, 700);
+    // 同一轮多个 Insert 调用时,前一段已定稿;tool 落定后的"修复"来晚了,
+    // 不能按当前段落改(segLen=0)。把流式原文和块引用记进 doneSegments,
+    // 轮末按"最终参数与流式原文互为前缀"匹配后整段替换,后续调用的内容
+    // 不会被前一调的修复截掉。
+    function aiChainFinishSegment() {
+        var blocks = aiChain.segBlocks || [];
+        var text = aiChain.buffered || '';
+        if (!blocks.length && !String(text).trim())
+            return;
+        aiChain.doneSegments = aiChain.doneSegments || [];
+        aiChain.doneSegments.push({ blocks: blocks.slice(), text: text });
+    }
+    // 认领已定稿段:匹配到就立刻从池里移除,避免轮末按文本再匹配时
+    // 撞上内容相同的后一段(同一请求里重复章节)
+    function aiChainQueueDoneRepair(finalText) {
+        var t = String(finalText == null ? '' : finalText);
+        if (!t.trim()) return;
+        var seg = aiChainFindDoneSegment(t);
+        if (!seg) return;
+        var segs = aiChain.doneSegments || [];
+        var at = segs.indexOf(seg);
+        if (at >= 0) segs.splice(at, 1);
+        // 流式原文与最终参数一致(只有尾部空白差异):内容已经正确
+        if (String(seg.text || '').replace(/\s+$/, '') === t.replace(/\s+$/, '')) return;
+        aiChain.pendingRepairs = aiChain.pendingRepairs || [];
+        aiChain.pendingRepairs.push({ text: t, blocks: (seg.blocks || []).slice() });
+    }
+    // 在已定稿的各段里找与最终参数互为前缀的那一段(流式原文 ↔ 最终参数
+    // 只应有转义/截断差异);找不到返回 null
+    function aiChainFindDoneSegment(finalText) {
+        var segs = aiChain.doneSegments || [];
+        var target = String(finalText || '').replace(/\s+$/, '');
+        if (!target || !segs.length) return null;
+        var best = null, bestCommon = -1;
+        for (var i = 0; i < segs.length; ++i) {
+            var st = String(segs[i].text || '').replace(/\s+$/, '');
+            if (!st) continue;
+            if (st === target) return segs[i];
+            if (target.indexOf(st) === 0 || st.indexOf(target) === 0) {
+                var common = Math.min(st.length, target.length);
+                if (common > bestCommon) { best = segs[i]; bestCommon = common; }
+            }
+        }
+        return best;
+    }
+    function aiChainApplyDoneRepairs() {
+        var list = aiChain.pendingRepairs || [];
+        if (!list.length) return;
+        aiChain.pendingRepairs = [];
+        for (var i = 0; i < list.length; ++i)
+            aiChainRepairDoneSegment(list[i]);
+    }
+    // 撤销本轮已写入的内容(网络失败自动重试前由宿主调用):
+    // 本轮所有 Insert 段从第一段起点到当前段终点是一段连续区域,一次性
+    // 删掉;再清掉残留结构块(hr/表格壳没有可删文本)。重试只发生在第一轮
+    // (AiWorker: turn == 1 && !retried),所以 doneSegments 全属于本轮。
+    // 源码模式:aiWriteChunk 直接走 textarea 插入,按记录的起点回退选区
+    function aiChainCancelSv() {
+        var restored = false;
+        if (typeof aiChain.svSnapshot === 'string' && vd) {
+            try {
+                vd.setValue(aiChain.svSnapshot, false);
+                restored = true;
+            } catch (e) { restored = false; }
+        }
+        var root = editorRoot();
+        var pos = root ? contentLength(root) : 0;
+        if (restored && root) {
+            try {
+                placeCaretAtContentOffset(pos);
+                if (vd) vd.focus({ preventScroll: true });
+            } catch (e2) {}
+        }
+        aiChain.offset = pos;
+        aiChain.segStart = pos;
+        aiChain.segLen = 0;
+        aiChain.turnStart = pos;
+        aiChain.turnDoneFrom = 0;
+        aiChain.buffered = '';
+        aiChain.tail = '';
+        aiChain.tailP = null;
+        rerender();
+        if (vd) { try { onInput(vd.getValue()); } catch (e4) {} }
+    }
+    function aiChainCancelTurn() {
+        if (currentMode === 'sv') { aiChainCancelSv(); return; }
+        if (!aiChain.active) return;
+        aiWriting = true;
+        try {
+            var root = editorRoot();
+            if (!root) return;
+            // 只撤本轮:turnStart/turnDoneFrom 由 aiWriteTurnStart 在每轮
+            // 请求前记录;前面轮次已执行过工具调用(历史里有 tool 结果),
+            // 撤掉会和对话状态不一致
+            var doneFrom = typeof aiChain.turnDoneFrom === 'number' ? aiChain.turnDoneFrom : 0;
+            var turnStart = typeof aiChain.turnStart === 'number' ? aiChain.turnStart
+                : (aiChain.segStart >= 0 ? aiChain.segStart : aiChain.offset);
+            var groups = [];
+            var done = aiChain.doneSegments || [];
+            for (var i = doneFrom; i < done.length; ++i) groups.push(done[i].blocks || []);
+            groups.push(aiChain.segBlocks || []);
+            var total = contentLength(root);
+            var currentStart = Math.max(0, Math.min(
+                aiChain.segStart >= 0 ? aiChain.segStart : aiChain.offset, total));
+            var currentEnd = Math.max(currentStart, Math.min(aiChain.offset, total));
+            var minStart = Math.max(0, Math.min(turnStart, total));
+            var maxEnd = Math.max(currentEnd, minStart);
+            for (var g = 0; g < groups.length; ++g) {
+                var blocks = groups[g];
+                var last = null;
+                var len = 0;
+                for (var b = 0; b < blocks.length; ++b) {
+                    if (!blocks[b] || !blocks[b].isConnected) continue;
+                    last = blocks[b];
+                    len += contentLength(blocks[b]);
+                }
+                if (!last) continue;
+                var end = contentOffsetOfBlockEnd(last);
+                if (end < 0) continue;
+                var start = Math.max(0, end - len);
+                if (start < minStart) minStart = start;
+                if (end > maxEnd) maxEnd = end;
+            }
+            if (maxEnd > minStart) {
+                var range = contentRangeBetween(minStart, maxEnd);
+                if (range) {
+                    var sel = window.getSelection();
+                    sel.removeAllRanges();
+                    sel.addRange(range);
+                    var ok = false;
+                    try { ok = document.execCommand('delete'); } catch (e) {}
+                    if (!ok) { try { range.deleteContents(); } catch (e2) {} }
+                }
+            }
+            // 删文本删不掉的结构块(hr/表格/代码块外壳)
+            for (var g2 = 0; g2 < groups.length; ++g2)
+                for (var b2 = 0; b2 < groups[g2].length; ++b2)
+                    if (groups[g2][b2] && groups[g2][b2].isConnected) groups[g2][b2].remove();
+            aiChain.segBlocks = [];
+            aiChain.doneSegments = done.slice(0, doneFrom);
+            // pendingRepairs 只可能是前面轮次的(本轮修复在工具循环才产生,
+            // 流式失败时还没有),保留到轮末统一应用
+            aiChain.pendingTableRender = false;
+            aiChain.buffered = '';
+            aiChain.tail = '';
+            aiChain.tailP = null;
+            var pos = minStart >= 0 ? minStart : Math.max(0, Math.min(aiChain.offset, contentLength(root)));
+            aiChain.offset = pos;
+            aiChain.segStart = pos;
+            aiChain.segLen = 0;
+            aiChain.turnStart = pos;
+            aiChain.turnDoneFrom = aiChain.doneSegments.length;
+            // 清掉空的 AI 续写段
+            try {
+                var tails = root.querySelectorAll('p[data-ai-tail="1"]');
+                for (var t = 0; t < tails.length; ++t)
+                    if (!(tails[t].textContent || '').trim()) tails[t].remove();
+            } catch (eT) {}
+            rerender();
+            recordMathUndo();
+            if (vd) onInput(vd.getValue());
+        } finally { aiWriting = false; }
+    }
+    function aiChainRepairDoneSegment(entry) {
+        var target = String((entry && entry.text) || '').replace(/\s+$/, '');
+        var blocks = (entry && entry.blocks) ? entry.blocks.slice() : [];
+        if (!target || !blocks.length) return;
+        var root = editorRoot();
+        if (!root) return;
+        var anchor = null;
+        for (var b = blocks.length - 1; b >= 0; --b)
+            if (blocks[b] && blocks[b].isConnected) { anchor = blocks[b]; break; }
+        if (!anchor) return;
+        aiWriting = true;
+        try {
+            // 段尾可能是表格/分隔线等结构块,光标塞进去不可靠;统一在段后
+            // 放一个临时空段落当插入锚,插完把临时段落和哨兵一起移除
+            var temp = document.createElement('p');
+            temp.setAttribute('data-block', '0');
+            temp.setAttribute('data-ms-repair-temp', '1');
+            temp.appendChild(document.createTextNode(FM_GUARD));
+            anchor.after(temp);
+            var sel = window.getSelection();
+            var rg = document.createRange();
+            rg.selectNodeContents(temp);
+            rg.collapse(false);
+            sel.removeAllRanges();
+            sel.addRange(rg);
+            root.focus({ preventScroll: true });
+            recordMathUndo();
+            // 前置哨兵保证走块级插入路径:单段落内容也不会内联进临时段落
+            vd.insertMD(FM_GUARD + '\n\n' + finalText);
+            temp.remove();
+            removeFrontMatterGuard(root);
+            for (var k = 0; k < blocks.length; ++k)
+                if (blocks[k] && blocks[k].isConnected) blocks[k].remove();
+            recordMathUndo();
+            if (vd) onInput(vd.getValue());
+        } finally {
+            try { var t2 = root.querySelector('[data-ms-repair-temp="1"]'); if (t2) t2.remove(); } catch (eTmp) {}
+            aiWriting = false;
+        }
+    }
+    // AI 追加锚节点:在 DOM 中定位 aiChain.tail 的尾部(文档序最后一次
+    // 出现),供 appendData 确定性续写。找不到(被重建拆散)返回 null。
+    // 探针由长到短逐级尝试,规避尾文本被 spin 拆分到多个节点的情况。
+    function aiChainAnchorNode() {
+        var tail = aiChain.tail;
+        if (!tail || !tail.length) return null;
+        var el = editorRoot();
+        if (!el) return null;
+        var probes = [];
+        if (tail.length > 24) probes.push(tail.slice(-24));
+        if (tail.length > 12) probes.push(tail.slice(-12));
+        if (tail.length > 4) probes.push(tail.slice(-4));
+        probes.push(tail);
+        for (var pi = 0; pi < probes.length; ++pi) {
+            var probe = probes[pi];
+            var wk = contentWalker(el);
+            var n, last = null;
+            while ((n = wk.nextNode())) {
+                var i = n.data.lastIndexOf(probe);
+                if (i >= 0) last = { node: n, off: i + probe.length };
+            }
+            if (last) return last;
+        }
+        return null;
     }
 
     // 代码块上下的视觉间距来自块 margin,浏览器不会在 margin 区域放光标。
@@ -610,9 +1739,22 @@
     // 实测 kids: ['P','yaml-front-matter']),必须扫全篇,不能只看首块。
     var fmHadBefore = false;      // 加载时文档自带 front matter(setContent/初始渲染置位)
     var fmExisted = false;        // 已认可的 front matter(粘贴产生后置位,不再回退)
-    var fmPasteGuardUntil = 0;    // 粘贴/拖放后的短窗:期间出现的 fm 属用户粘贴,保留
-    document.addEventListener('paste', function () { fmPasteGuardUntil = Date.now() + 800; }, true);
-    document.addEventListener('drop', function () { fmPasteGuardUntil = Date.now() + 800; }, true);
+    var fmPasteGuardUntil = 0;    // 粘贴/拖放 fm 围栏后的短窗:期间出现的顶部 fm 属用户粘贴,保留
+    // 只有真粘贴了以 --- 围栏开头的内容才设守卫:此前任意粘贴都放行 800ms,
+    // 期间敲 --- 会把误触发的 fm "转正"(fmExisted 永久置位),元数据吞字
+    // bug 整个会话复发
+    function pasteStartsWithFence(dt) {
+        if (!dt) return false;
+        var t = '';
+        try { t = dt.getData('text/plain') || ''; } catch (e) { return false; }
+        return /^\uFEFF?\s*---[ \t]*\r?\n/.test(t);
+    }
+    document.addEventListener('paste', function (e) {
+        if (pasteStartsWithFence(e.clipboardData)) fmPasteGuardUntil = Date.now() + 800;
+    }, true);
+    document.addEventListener('drop', function (e) {
+        if (pasteStartsWithFence(e.dataTransfer)) fmPasteGuardUntil = Date.now() + 800;
+    }, true);
     // 同拍兜底:非合成输入时第一时间处理(Vditor 的 input 回调要等 undoDelay)
     document.addEventListener('input', function () {
         if (currentMode !== 'ir') return;
@@ -620,7 +1762,10 @@
     }, true);
     var fmObserver = new MutationObserver(function () {
         if (currentMode !== 'ir') return;
-        setTimeout(revertTypingFrontMatter, 0);
+        // 必须同步还原:MutationObserver 回调是微任务,渲染前执行,fm 卡片
+        // 永不落屏;此前 setTimeout(0) 是宏任务,卡片先被绘制一帧 —— 这就是
+        // "输入 --- 再输 = 会闪一下"的根因
+        revertTypingFrontMatter();
     });
     function observeFrontMatter() {
         var root = editorRoot();
@@ -633,12 +1778,56 @@
         if (!root || !root.firstElementChild
             || root.firstElementChild.getAttribute('data-type') !== 'yaml-front-matter') {
             fmHadBefore = false;
+            fmExisted = false;   // 跨文档泄漏:换入无 fm 文档时一并清"已认可"
             return;
         }
         // 加载时文档就带 front matter:视为合法,输入路径不回退
         fmHadBefore = true;
         fmExisted = true;
     }
+    // 程序化插入的 Markdown 若以 '---' 行开头,Lute 会把整段当成 YAML
+    // front matter(标题/公式/列表全被吞进元数据卡片),回退逻辑再把它逐行
+    // 拍平,正文就变成 "---# 标题" 这类纯文本(用户截图)。插入前垫一个
+    // 不可见哨兵段,让 '---' 落在文档中部按分隔线(<hr>)解析;插入后立即
+    // 移除哨兵,不参与正文序列化。
+    var FM_GUARD = '\u2063';   // INVISIBLE SEPARATOR,正文里不会出现
+    function startsWithFrontMatter(md) {
+        return /^\s*---[ \t]*(?:\r?\n|$)/.test(String(md || ''));
+    }
+    function removeFrontMatterGuard(root) {
+        if (!root) return;
+        var kids = root.children;
+        for (var gi = 0; gi < kids.length; gi++) {
+            if ((kids[gi].textContent || '').replace(/[\s\u200b]/g, '') === FM_GUARD) {
+                kids[gi].remove();
+                return;
+            }
+        }
+    }
+    // 以 --- 开头的 Markdown 走哨兵插入,其余照旧
+    function insertMarkdownSafe(md) {
+        if (!vd) return;
+        md = String(md == null ? '' : md);
+        if (!md) return;
+        if (!startsWithFrontMatter(md)) { vd.insertMD(md); return; }
+        vd.insertMD(FM_GUARD + '\n\n' + md);
+        removeFrontMatterGuard(editorRoot());
+    }
+    // 粘贴:文档顶部保留"整篇带 front matter"的语义(粘贴/加载自带合法),
+    // 中部才把 --- 当分隔线,避免把正文吞成元数据卡片
+    function insertMarkdownAtCaret(md) {
+        md = String(md == null ? '' : md);
+        var b = caretBlock();
+        var root = editorRoot();
+        if (b && root && b !== root.firstElementChild) { insertMarkdownSafe(md); return; }
+        // 顶部整篇粘贴以 --- 围栏开头:认可为 front matter(不回退)
+        if (startsWithFrontMatter(md)) {
+            fmExisted = true;
+            fmPasteGuardUntil = Date.now() + 800;
+        }
+        if (vd) vd.insertMD(md);
+    }
+
     function revertTypingFrontMatter() {
         var root = editorRoot();
         if (!root) return;
@@ -651,23 +1840,28 @@
             }
         }
         if (!first) { fmExisted = false; return; }
-        if (fmHadBefore || fmExisted) return;
-        if (Date.now() < fmPasteGuardUntil) { fmExisted = true; return; }   // 粘贴产生:保留
+        var isTop = root.firstElementChild === first;
+        // 顶部 fm:文档自带 / 已认可 / 真粘贴了 fm 围栏 → 合法保留
+        if (isTop && (fmHadBefore || fmExisted)) return;
+        if (isTop && Date.now() < fmPasteGuardUntil) { fmExisted = true; return; }
+        // 中部出现的 fm 一律回退(真实的 --- 分隔线不该变成元数据卡片),
+        // 顶部未被认可的(打字/程序化插入)也回退
         var code = first.querySelector('code[data-type="yaml-front-matter"]');
-        var content = ((code ? code.textContent : '') || '').replace(/\u200b/g, '');
-        content = content.replace(/\n+/g, '');   // 还原为正文段落,不保留换行
+        var raw = ((code ? code.textContent : '') || '').replace(/\u200b/g, '');
         try { vd.vditor.undo.addToUndoStack(vd.vditor); } catch (e0) {}
-        var p = document.createElement('p');
-        p.setAttribute('data-block', '0');
-        p.textContent = '---' + content;
-        first.replaceWith(p);
-        fmExisted = false;
+        // 还原成 Markdown 重新渲染:逐行拍平成 <p> 会把标题/公式/列表全变成
+        // 纯文本("---# 傅里叶变换"、## 定义不渲染)。哨兵插在 fm 块之后,
+        // 再删掉 fm 块,顺序与位置都不变
+        var md = ('---\n' + raw.replace(/^\n+|\n+$/g, '')).replace(/\s+$/, '');
         var sel = window.getSelection();
         var rg = document.createRange();
-        rg.selectNodeContents(p);
+        rg.selectNodeContents(first);   // insertMD 的落点 = 选区所在块之后
         rg.collapse(false);
         sel.removeAllRanges();
         sel.addRange(rg);
+        insertMarkdownSafe(md);
+        first.remove();
+        fmExisted = false;
         try { vd.vditor.undo.addToUndoStack(vd.vditor); } catch (e1) {}
         if (vd) vd.focus();
         document.dispatchEvent(new Event('selectionchange'));
@@ -693,7 +1887,7 @@
             pushStats();
             pushOutline();
             pushFirstLine();   // 默认文件名候选(有变化才发)
-            renderColorTags();
+            applyCenterMarkers(); renderColorTags();
             decorateAllCodeBlocks();
             updateMathPop();   // 气泡内容跟随公式源码
         }, 300);
@@ -763,7 +1957,7 @@
         scheduleCbEditSync();
         // Moving the caret must not cancel pending content/title/outline work.
         clearTimeout(selectionStatsTimer);
-        selectionStatsTimer = setTimeout(function () { pushStats(); renderColorTags(); }, 350);
+        selectionStatsTimer = setTimeout(function () { pushStats(); renderColorTags(); applyCenterMarkers(); }, 350);
     }
     document.addEventListener('selectionchange', onSelectionChange);
 
@@ -1596,8 +2790,18 @@
         var meta = langMeta(id);
         ensureLangIcons();
         var label = lang ? meta[1] : '代码语言';
-        codeLangBtn.innerHTML = (lang ? langBadgeHtml(meta) : '')
-            + '<span>' + label + '</span>';
+        // label 可能是未知语言的围栏 info-string 原文(用户可编辑):必须走
+        // textContent 组装 —— 直拼 innerHTML 会把打开文档里的 ```<img src=…>
+        // 之类当 HTML 解析(CSP 挡脚本,但放行远程图片/内联样式注入)
+        codeLangBtn.textContent = '';
+        if (lang) {
+            var badge = document.createElement('template');
+            badge.innerHTML = langBadgeHtml(meta);   // 已知语言徽标来自内置目录,安全
+            codeLangBtn.appendChild(badge.content);
+        }
+        var langSpan = document.createElement('span');
+        langSpan.textContent = label;
+        codeLangBtn.appendChild(langSpan);
         codeLangBtn.style.display = 'flex';
         var rect = block.getBoundingClientRect();
         var w = codeLangBtn.offsetWidth || 88;
@@ -2329,6 +3533,7 @@
     // (execCommand/insertValue 插入的 **x**/# 标记停在文本态的根因就是缺这一步)
     function rerender() {
         try {
+            normalizePasteCaret();   // 根锚点下合成 input 会退化为整篇重解析并吞空段
             var t = editorRoot();
             if (t) t.dispatchEvent(new Event('input', { bubbles: true }));
         } catch (e) {}
@@ -2441,7 +3646,8 @@
         if (format.bold) { prefix += '\\pmb{\n'; suffix = '\n}' + suffix; }
         var text = prefix + format.body + suffix;
         try {
-            if (mathMode !== 'mathjax') window.katex.renderToString(text, {
+            // KaTeX 仅在 markdown 模式加载;mathjax/dual 由 MathJax 就地报错
+            if (mathMode === 'markdown') window.katex.renderToString(text, {
                 displayMode: true, macros: vd.vditor.options.preview.math.macros || {}
             });
         } catch (error) {
@@ -2932,24 +4138,66 @@
         var replaced = false;
         var newBlockIdx = 0;
         var fencesBefore = 0;
+        // 确定性定位用户刚敲围栏的段落:DOM 里位于当前段落之前的代码块数 k
+        // (md 围栏成对,第 k 块的开栏前必有 2k 条围栏)→ 只认
+        // Math.floor(fencesBefore/2) === k 的候选行。全文正向扫"第一个
+        // 同文本偶数位围栏"会命中更早代码块的同名开栏:它文本相同、也在
+        // 偶数位,先被改写,旧块当场散架、内容漏进正文(自动保存 2s 后落盘)
+        var domBlocksBefore = -1;
+        try {
+            var er = editorRoot();
+            var cbs = er ? er.querySelectorAll('div[data-type="code-block"]') : [];
+            domBlocksBefore = 0;
+            for (var k = 0; k < cbs.length; k++) {
+                // cbs 按文档序排列;一旦到当前段落或其后即停
+                if (cbs[k].compareDocumentPosition(block) & Node.DOCUMENT_POSITION_FOLLOWING)
+                    domBlocksBefore++;
+                else break;
+            }
+        } catch (eDom) { domBlocksBefore = -1; }
         for (var i = 0; i < lines.length; i++) {
             // 剥零宽与转义反斜杠后比对:getValue 里围栏可能被 Lute 转成 \` 形态
             var ln = lines[i].replace(/\u200b/g, '').replace(/\\([`~])/g, '$1');
             if (ln.trim() === typedFence && fencesBefore % 2 === 0) {
                 // 只认"开启位"的围栏:前面代码块的闭合 ``` 与用户敲的裸 ```
                 // 文本相同,首字符匹配会命中别人的闭合围栏并改坏那个块
+                var blockIdx = Math.floor(fencesBefore / 2);
+                if (domBlocksBefore >= 0 && blockIdx !== domBlocksBefore) {
+                    // 位置对不上:这是别人的开栏(旧 bug 的命中点),跳过
+                    if (/^\s*(```|~~~)/.test(lines[i]))
+                        fencesBefore++;
+                    continue;
+                }
                 lines[i] = fence;
                 lines.splice(i + 1, 0, '', fenceCh + fenceCh + fenceCh);
-                newBlockIdx = Math.floor(fencesBefore / 2);
+                newBlockIdx = blockIdx;
                 replaced = true;
                 break;
             }
             if (/^\s*(```|~~~)/.test(lines[i]))
                 fencesBefore++;
         }
+        // DOM 定位失败(结构异常)才回退到旧的首个偶数位匹配
+        if (!replaced && domBlocksBefore < 0) {
+            fencesBefore = 0;
+            for (var i2 = 0; i2 < lines.length; i2++) {
+                var ln2 = lines[i2].replace(/\u200b/g, '').replace(/\\([`~])/g, '$1');
+                if (ln2.trim() === typedFence && fencesBefore % 2 === 0) {
+                    lines[i2] = fence;
+                    lines.splice(i2 + 1, 0, '', fenceCh + fenceCh + fenceCh);
+                    newBlockIdx = Math.floor(fencesBefore / 2);
+                    replaced = true;
+                    break;
+                }
+                if (/^\s*(```|~~~)/.test(lines[i2]))
+                    fencesBefore++;
+            }
+        }
         if (!replaced) return false;
         try { vd.vditor.undo.addToUndoStack(vd.vditor); } catch (e) {}
+        var __blanks = captureBlankLayout();          // setValue 吞空行,先留快照
         vd.setValue(lines.join('\n'), false); // 用户操作,走 onInput 标脏
+        rebuildBlanksByPattern(__blanks);             // 原位回插空行
         scheduleGutters();
         decorateAllCodeBlocks();
         var focusConverted = function () {
@@ -3147,6 +4395,9 @@
     // ------------------------------------------------------------------
     var MS_COLOR_SPAN = /<span[^>]*data-ms-color[^>]*>([\s\S]*?)<\/span>/gi;
     var MS_UNDERLINE_SPAN = /<span[^>]*data-ms-underline[^>]*>([\s\S]*?)<\/span>/gi;
+    // 查找高亮 span(运行时 DOM 标记):与颜色 span 同理,绝不能落盘 ——
+    // 否则 Ctrl+F 后保存,命中处会以 <span data-ms-find ...> 形态写进 .md
+    var MS_FIND_SPAN = /<span[^>]*data-ms-find[^>]*>([\s\S]*?)<\/span>/gi;
 
     // a 在文档序上是否早于 b
     function nodeBefore(a, b) {
@@ -3370,12 +4621,13 @@
         open.parentNode.replaceChild(mk, open);
     }
 
-    // 上色/下划线 span 万一被 Lute 带进 markdown,落盘/导出前剥掉(只剥自己生成的)
+    // 上色/下划线/查找高亮 span 万一被 Lute 带进 markdown,落盘/导出前剥掉(只剥自己生成的)
     function stripColorSpans(text) {
         try {
             return String(text)
                 .replace(MS_COLOR_SPAN, '$1')
-                .replace(MS_UNDERLINE_SPAN, '$1');
+                .replace(MS_UNDERLINE_SPAN, '$1')
+                .replace(MS_FIND_SPAN, '$1');
         } catch (e) { return text; }
     }
 
@@ -3864,6 +5116,508 @@
         if (vd) vd.focus();
     }
 
+    // ── 源码模式:右侧预览跟随光标所在块 ──────────────────────────
+    // Typora 语义:打字/删除时右侧预览跟着滚到正在编辑的位置。此前
+    // Vditor 只在 Enter 时跟随,删除/普通输入时预览停在原地(用户:
+    // 光标都到下面了,右边没跟下去)。按块序号映射预览块,最近滚动。
+    var svFollowTimer = null;
+    document.addEventListener('input', function () {
+        if (currentMode !== 'sv' || !vd) return;
+        clearTimeout(svFollowTimer);
+        svFollowTimer = setTimeout(followPreviewToCaret, 120);
+    }, true);
+    function followPreviewToCaret() {
+        var ed = editorRoot();
+        var previewEl = document.querySelector('.vditor-preview');
+        if (!ed || !previewEl || !previewEl.children.length) return;
+        var s = window.getSelection();
+        if (!s.rangeCount) return;
+        var sc = s.getRangeAt(0).startContainer;
+        var block = sc;
+        while (block && block.parentElement !== ed) block = block.parentElement;
+        if (!block) return;
+        var bi = Array.prototype.indexOf.call(ed.children, block);
+        if (bi < 0) return;
+        // 源码块与预览块大致 1:1;数量不一致时按比例折算
+        var pi = Math.round(bi * (previewEl.children.length - 1) / Math.max(1, ed.children.length - 1));
+        var target = previewEl.children[pi];
+        if (target) target.scrollIntoView({ block: 'nearest' });
+    }
+    // ── 输入后光标可见保险(IR/wysiwyg)────────────────────────────
+    // 任何输入后,若光标已落在视口之外(装饰重建/行高变化导致的位移),
+    // 自动滚回可见 —— 直接兜住"光标往下看不见了,不自动跟着走"。
+    // scrollIntoView nearest:可见时是 no-op,不会引发跳动
+    // sv 单独处理:Vditor 每次输入都用 Lute spin 重建行 DOM(浏览器的
+    // 原生"输入时滚到光标"被重建打断,scrollCenter 又只在打字机模式
+    // 生效),必须在重建完成后的下一帧对回放后的光标补一次滚动。
+    // 不能用 scrollIntoView:空行光标的 range 矩形是 0×0(Chromium 对
+    // 零尺寸元素不滚动),手动按滚动容器调 scrollTop,矩形缺失时退到
+    // 光标所在块(data-block div,有全宽矩形)
+    function svFollowCaret() {
+        var sel = window.getSelection();
+        if (!sel || !sel.rangeCount || !sel.isCollapsed) return;
+        var root = editorRoot();
+        if (!root) return;
+        var r = sel.getRangeAt(0);
+        var sc = r.startContainer;
+        var el = sc.nodeType === 3 ? sc.parentElement : sc;
+        if (!el || !root.contains(el)) return;
+        var rect = r.getBoundingClientRect();
+        if (!rect || (rect.top === 0 && rect.bottom === 0)) {
+            // 退化 range(Vditor 回放的元素锚点偏移越界):行内 span 自身
+            // 也有行高矩形(空行 w=0 h=行高),足够定位垂直位置
+            if (el.getBoundingClientRect) rect = el.getBoundingClientRect();
+        }
+        if (!rect || (rect.top === 0 && rect.bottom === 0)) {
+            var sib = el.previousElementSibling || el.nextElementSibling;
+            if (sib && sib.getBoundingClientRect) rect = sib.getBoundingClientRect();
+        }
+        if (!rect || (rect.top === 0 && rect.bottom === 0)) {
+            var blk = el;
+            while (blk && blk !== root &&
+                !(blk.getAttribute && blk.getAttribute('data-block'))) blk = blk.parentElement;
+            if (blk && blk !== root && blk.getBoundingClientRect)
+                rect = blk.getBoundingClientRect();
+        }
+        if (!rect || (rect.top === 0 && rect.bottom === 0)) {
+            if (el.scrollIntoView) el.scrollIntoView({ block: 'nearest' });
+            return;
+        }
+        var scr = null;
+        for (var n = root; n && n !== document.body; n = n.parentElement) {
+            var st = getComputedStyle(n);
+            if (/(auto|scroll)/.test(st.overflowY) && n.scrollHeight > n.clientHeight + 2) { scr = n; break; }
+        }
+        if (!scr) return;
+        var box = scr.getBoundingClientRect();
+        var margin = 40;
+        if (rect.top < box.top + margin)
+            scr.scrollTop += rect.top - box.top - margin;
+        else if (rect.bottom > box.bottom - margin)
+            scr.scrollTop += rect.bottom - box.bottom + margin;
+    }
+    var caretScrollTimer = null;
+    document.addEventListener('input', function () {
+        if (currentMode === 'sv') {
+            setTimeout(function () {
+                if (currentMode === 'sv') svFollowCaret();
+            }, 0);
+            svLinesLater();
+            return;
+        }
+        clearTimeout(caretScrollTimer);
+        caretScrollTimer = setTimeout(function () {
+            var sel = window.getSelection();
+            if (!sel || !sel.rangeCount || !sel.isCollapsed) return;
+            var sc = sel.getRangeAt(0).startContainer;
+            var el = sc.nodeType === 3 ? sc.parentElement : sc;
+            if (el && el.scrollIntoView) el.scrollIntoView({ block: 'nearest' });
+        }, 150);
+    }, true);
+    // sv 的 Enter/Backspace/Delete/Tab 由 Vditor 在 keydown 里 preventDefault
+    // 后手动改 DOM、paste 也是手动插入 —— 都不产生 input 事件,必须在
+    // keydown 捕获段排一个宏任务,等 Vditor 重建完成后再跟随
+    // (不用 rAF:无头/后台不产帧时 rAF 会饿死,setTimeout 必触发)
+    function svFollowLater() {
+        setTimeout(function () {
+            if (currentMode === 'sv') {
+                svFollowCaret();
+                svRenderLineNos();
+            }
+        }, 0);
+    }
+    document.addEventListener('keydown', function (e) {
+        if (currentMode !== 'sv' || e.isComposing) return;
+        if (e.key !== 'Enter' && e.key !== 'Backspace' && e.key !== 'Delete' && e.key !== 'Tab') return;
+        svFollowLater();
+    }, true);
+    document.addEventListener('paste', function () {
+        if (currentMode !== 'sv') return;
+        svFollowLater();
+    }, true);
+
+    // ── sv 源码行号槽(Typora 式)────────────────────────────────────
+    // 每 10 行在左槽画一个淡灰行号;光标行永远显示行号并整行加浅灰底。
+    // 行号与状态栏严格同源:行数按 root.textContent(sv 取值文本)数,
+    // 表格/代码块藏在元素里的源码行一样算 —— 不会和状态栏分叉。
+    // 每行的 Y 用该行首字符的 Range 矩形定位;行首是隐藏 \n(空行)时取
+    // 其 newline span 的 <br> 矩形(实测 = 该空行的精确行顶);整段隐藏
+    // (表格源码)回退"最近精确定位行 + 行高×距离"。行号层挂在
+    // .vditor-content(非编辑容器)上,pointer-events 全关,纯视觉。
+    // 滚动只重摆不重算;内容变化走 setTimeout(0) 重建映射。
+    var svLineLayer = null, svLineTimer = 0;
+    function svRowHeight() {
+        var root = editorRoot();
+        if (!root) return 22;
+        var lh = parseFloat(getComputedStyle(root).lineHeight);
+        return (lh > 8 && lh < 200) ? lh : 22;
+    }
+    function svBuildLineMap() {
+        var root = editorRoot();
+        if (!root) return null;
+        var full = '', segs = [];
+        var wk = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+        var n;
+        while ((n = wk.nextNode())) {
+            if (!n.data.length) continue;   // 空文本节点:二分会命中它导致定位失败
+            segs.push({ node: n, start: full.length });
+            full += n.data;
+        }
+        var lines = full.split('\n');
+        var offs = [0];
+        for (var i = 0; i < lines.length; ++i) offs.push(offs[i] + lines[i].length + 1);
+        return { lines: lines, offs: offs, segs: segs, full: full };
+    }
+    // 第 k 行(0-based)首字符的行顶与行高(内容坐标);定位不到返回 null。
+    // 行高取字符自身矩形(标题行比正文高,统一 22px 会把号挤到下一行)
+    function svLineTop(map, k, base, rowH) {
+        var off = map.offs[k];
+        if (off >= map.full.length) return null;
+        var segs = map.segs, lo = 0, hi = segs.length - 1, seg = segs[0];
+        while (lo <= hi) {
+            var mid = (lo + hi) >> 1;
+            if (segs[mid].start <= off) { seg = segs[mid]; lo = mid + 1; }
+            else hi = mid - 1;
+        }
+        var idx = off - seg.start;
+        var node = seg.node;
+        if (idx >= node.data.length) return null;
+        var rg = document.createRange();
+        rg.setStart(node, idx); rg.setEnd(node, idx + 1);
+        var r = rg.getBoundingClientRect();
+
+        // 空行自己的裸 \n 就渲染在空行那一行上,直接取矩形顶;
+        // 非空行的首字符不是 \n,不会走到这个分支
+        if (r && r.height > 0 && !(r.top === 0 && r.bottom === 0))
+            return { y: r.top + base, h: r.height };
+        // 隐藏字符:空行的 \n 藏在 newline span 里,该 span 的 <br> 矩形
+        // 实测 = 这个空行的精确行顶
+        var p = node.parentElement;
+        var nl = p && p.closest ? p.closest('[data-type="newline"]') : null;
+        if (nl) {
+            var br = nl.querySelector('br');
+            if (br) {
+                var br2 = br.getBoundingClientRect();
+                if (br2 && br2.height > 0) return { y: br2.top + base, h: br2.height };
+            }
+        }
+        return null;
+    }
+    function svCaretContentY(root) {
+        var sel = window.getSelection();
+        if (!sel || !sel.rangeCount || !sel.isCollapsed) return null;
+        var r = sel.getRangeAt(0);
+        var sc = r.startContainer;
+        var el = sc.nodeType === 3 ? sc.parentElement : sc;
+        if (!el || !root.contains(el)) return null;
+        var rect = r.getBoundingClientRect();
+        if (!rect || (rect.top === 0 && rect.bottom === 0)) {
+            if (el.getBoundingClientRect) rect = el.getBoundingClientRect();
+        }
+        if (!rect || (rect.top === 0 && rect.bottom === 0)) {
+            var sib = el.previousElementSibling || el.nextElementSibling;
+            if (sib && sib.getBoundingClientRect) rect = sib.getBoundingClientRect();
+        }
+        if (!rect || (rect.top === 0 && rect.bottom === 0)) return null;
+        var scrTop = root.getBoundingClientRect().top;
+        return { y: rect.top - scrTop + root.scrollTop, h: rect.height };
+    }
+    // 光标在取值文本中的偏移(Range.toString 与 textContent 同序同源)
+    function svCaretTextOffset(root) {
+        var sel = window.getSelection();
+        if (!sel || !sel.rangeCount) return -1;
+        var r = sel.getRangeAt(0);
+        if (!root.contains(r.startContainer)) return -1;
+        var tmp = document.createRange();
+        tmp.selectNodeContents(root);
+        tmp.setEnd(r.startContainer, r.startOffset);
+        return tmp.toString().length;
+    }
+    function svRenderLineNos() {
+        if (currentMode !== 'sv') return;
+        var root = editorRoot();
+        if (!root || !root.parentElement) return;
+        var host = root.parentElement;
+        if (!svLineLayer || svLineLayer.parentNode !== host) {
+            svLineLayer = document.createElement('div');
+            svLineLayer.className = 'ms-sv-lines';
+            svLineLayer.setAttribute('data-ms-ui', 'code');   // 观察器过滤用
+            host.appendChild(svLineLayer);
+        }
+        svLineLayer.innerHTML = '';
+        // 行号贴着文字列左缘(Typora 式):按源码面板的实际左内边距定位,
+        // 右对齐到正文前 2px;缩放/模式改内边距后这里自动跟随
+        var padLeft = parseFloat(getComputedStyle(root).paddingLeft) || 0;
+        var noLeft = Math.max(0, padLeft - 36);
+        // 每次渲染都从当前 DOM 现算文本结构(纯遍历,无矩形调用,代价小);
+        // 不缓存 —— 任何缓存都会在编辑器重建/部分渲染的间隙里变成陈旧数据
+        var map = svBuildLineMap(root);
+        if (!map || !map.lines.length) return;
+        var scrRect = root.getBoundingClientRect();
+        var hostRect = host.getBoundingClientRect();
+        var scrollTop = root.scrollTop;
+        var rowH = svRowHeight();
+        // 层只盖源码面板(宿主可能横跨源码+预览两栏,100% 会伸进预览)
+        svLineLayer.style.left = (scrRect.left - hostRect.left) + 'px';
+        svLineLayer.style.top = (scrRect.top - hostRect.top) + 'px';
+        svLineLayer.style.width = scrRect.width + 'px';
+        svLineLayer.style.height = scrRect.height + 'px';
+        var base = scrollTop - scrRect.top;
+        var viewTop = scrollTop;                    // 可视区内容顶(层=源码面板)
+        var viewBottom = scrollTop + scrRect.height;
+        // 光标行:偏移 → 行 index(offs 升序二分)
+        var caretOff = svCaretTextOffset(root);
+        var caretIdx = -1;
+        if (caretOff >= 0) {
+            var lo = 0, hi = map.offs.length - 1;
+            while (lo <= hi) {
+                var mid = (lo + hi) >> 1;
+                if (map.offs[mid] <= caretOff) { caretIdx = mid; lo = mid + 1; }
+                else hi = mid - 1;
+            }
+            if (caretIdx >= map.lines.length) caretIdx = map.lines.length - 1;
+        }
+        // 行 Y:每 10 行 + 光标行。整段隐藏的行(表格/代码块的内部源码)
+        // 定位不到 Y:先按可见锚点算,再对 null 的行回填 —— 向后借最近的
+        // 精确行 - 行高×距离,再向前借,最后用根顶兜底
+        try {
+        var need = [];
+        for (var k = 0; k < map.lines.length; ++k) {
+            if (k === caretIdx || (k + 1) % 10 === 0) need.push(k);
+        }
+        var yByK = {};
+        var lastExactK = -1, lastExactY = 0;
+        for (var ni = 0; ni < need.length; ++ni) {
+            var kk = need[ni];
+            var yy = svLineTop(map, kk, base, rowH);
+            if (yy !== null) { lastExactK = kk; lastExactY = yy.y; yByK[kk] = yy; }
+        }
+        for (ni = 0; ni < need.length; ++ni) {
+            var kk2 = need[ni];
+            if (yByK[kk2] !== undefined) continue;
+            var found = null, dist = 0, j = ni;
+            while (++j < need.length) {
+                if (yByK[need[j]] !== undefined) { found = yByK[need[j]].y; dist = need[j] - kk2; break; }
+            }
+            if (found === null) {
+                var rootTop = root.getBoundingClientRect().top;
+                found = rootTop - scrRect.top + scrollTop;
+                dist = kk2;
+            }
+            yByK[kk2] = { y: found - rowH * dist, h: rowH };
+        }
+        // 光标整行浅底:优先用行映射的 Y(与行号同源,burst 态也不漂),
+        // 映射没有时才退到光标自己的可视矩形
+        var caret = svCaretContentY(root);
+        if (caretIdx >= 0 || caret) {
+            var hl = document.createElement('div');
+            hl.className = 'ms-sv-hl';
+            if (caretIdx >= 0 && yByK[caretIdx] !== undefined) {
+                hl.style.top = (yByK[caretIdx].y - viewTop) + 'px';
+                hl.style.height = Math.max(yByK[caretIdx].h, rowH) + 'px';
+            } else if (caret) {
+                hl.style.top = (caret.y - viewTop) + 'px';
+                hl.style.height = Math.max(caret.h, rowH) + 'px';
+            } else {
+                hl = null;
+            }
+            if (hl) svLineLayer.appendChild(hl);
+        }
+        for (ni = 0; ni < need.length; ++ni) {
+            var k3 = need[ni];
+            var no = k3 + 1;
+            var isCaret = k3 === caretIdx;
+            var y3 = yByK[k3];
+            if (y3.y < viewTop - 24 || y3.y > viewBottom + 24) continue;
+            var el = document.createElement('div');
+            el.className = 'ms-sv-no' + (isCaret ? ' caret' : '');
+            el.textContent = no;
+            el.style.left = noLeft + 'px';
+            el.style.top = (y3.y - viewTop + y3.h / 2) + 'px';   // 按行高垂直居中
+            svLineLayer.appendChild(el);
+        }
+        } catch (eRender) { console.error("ms-sv-lines render:", eRender); }
+    }
+    function svLinesLater() {
+        clearTimeout(svLineTimer);
+        svLineTimer = setTimeout(function () {
+            svLineTimer = 0;
+            if (currentMode !== 'sv') return;
+            svRenderLineNos();
+        }, 0);
+    }
+    // 滚动时重摆(每次渲染都现算,无缓存)
+    document.addEventListener('scroll', function () {
+        if (currentMode !== 'sv') return;
+        svRenderLineNos();
+    }, true);
+    // 点击/方向键移动光标不产生 input:selectionchange 里重摆高亮与光标行号
+    var svCaretTimer = 0;
+    document.addEventListener('selectionchange', function () {
+        if (currentMode !== 'sv') return;
+        clearTimeout(svCaretTimer);
+        svCaretTimer = setTimeout(function () {
+            svCaretTimer = 0;
+            if (currentMode === 'sv') svRenderLineNos();
+        }, 0);
+    });
+    // ── Ctrl+E 居中:段落/标题用尾部 <!-- center --> 标记持久化(纯文本
+    //    可移植,重开不丢),渲染层隐藏标记并给块加 text-align:center;
+    //    表格用列 align 属性(Lute 序列化回 | :---: | 冒号,原生持久化)。
+    //    spin 会剥块上的样式,每次 input 随 renderColorTags 一并重放。
+    var CENTER_MARKER = '<!-- center -->';
+    function lineEndsWithCenter(line) {
+        return line.replace(/[ \t]+$/, '').endsWith(CENTER_MARKER);
+    }
+    function blockEndsWithCenter(block) {
+        return lineEndsWithCenter((block.textContent || '').replace(/\u200b/g, '').replace(/[ \t]+$/, ''));
+    }
+    // 居中判定(隐藏 span 感知):已隐藏的标记 span 存在且仍含标记 → 居中;
+    // 否则看可见文本尾部。用户手删标记文本 → 自动取消居中
+    function blockCentered(block) {
+        var hid = block.querySelector('span[data-ms-center]');
+        if (hid) return (hid.textContent || '').indexOf(CENTER_MARKER) >= 0;
+        return blockEndsWithCenter(block);
+    }
+    function hideCenterMarker(block) {
+        // 找最后一个含标记的文本节点 → 拆分 → 标记段装进隐藏 span
+        var wk = contentWalker(block);
+        var n, target = null, idx = -1;
+        while ((n = wk.nextNode())) {
+            var i = (n.data || '').lastIndexOf(CENTER_MARKER);
+            if (i >= 0) { target = n; idx = i; }
+        }
+        if (!target || idx < 0) return;
+        var markerPart = target.data.slice(idx);
+        target.deleteData(idx, markerPart.length);
+        var span = document.createElement('span');
+        span.setAttribute('data-ms-center', '1');
+        span.style.display = 'none';
+        span.appendChild(document.createTextNode(markerPart));
+        if (target.nextSibling) target.parentNode.insertBefore(span, target.nextSibling);
+        else target.parentNode.appendChild(span);
+    }
+    function removeCenterMarker(block) {
+        var hid = block.querySelector('span[data-ms-center]');
+        if (hid) hid.remove();
+        var wk = contentWalker(block);
+        var n, target = null, idx = -1;
+        while ((n = wk.nextNode())) {
+            var i = (n.data || '').lastIndexOf(CENTER_MARKER);
+            if (i >= 0) { target = n; idx = i; }
+        }
+        if (!target || idx < 0) return;
+        var start = idx;
+        if (start > 0 && target.data.charAt(start - 1) === ' ') start--;
+        target.deleteData(start, idx + CENTER_MARKER.length - start);
+    }
+    function applyCenterMarkers() {
+        if (currentMode !== 'ir' || !vd) return;
+        var root = editorRoot();
+        if (!root || !root.children) return;
+        var caretBlk = null;
+        try { caretBlk = caretBlock(); } catch (e0) {}
+        Array.prototype.forEach.call(root.children, function (block) {
+            if (!/^(P|H1|H2|H3|H4|H5|H6)$/.test(block.tagName)) return;
+            var centered = blockCentered(block);
+            var hid = block.querySelector('span[data-ms-center]');
+            if (centered) {
+                // 居中样式【立即生效,含光标所在块】—— 纯样式不动 DOM 结构,
+                // 不影响输入。需要延后的只有"隐藏标记文本"这一个 DOM 操作:
+                // 编辑中拆分文本节点会干扰 Vditor 的输入/撤销状态
+                block.style.textAlign = 'center';
+                if (!hid && block !== caretBlk) hideCenterMarker(block);
+            } else {
+                if (block.style.textAlign === 'center') block.style.textAlign = '';
+                // 光标所在块:隐藏标记暂留(样式已清,不视觉残留),
+                // 光标离开后由本函数收尾
+                if (hid && block !== caretBlk) hid.remove();
+            }
+        });
+    }
+    function toggleTableColCenter(cell) {
+        var table = cell.closest('table');
+        if (!table) return;
+        var idx = cell.cellIndex;
+        var toCenter = !(cell.getAttribute('align') === 'center' || cell.style.textAlign === 'center');
+        recordMathUndo();
+        Array.prototype.forEach.call(table.rows, function (row) {
+            var c = row.cells[idx];
+            if (!c) return;
+            if (toCenter) { c.setAttribute('align', 'center'); c.style.textAlign = 'center'; }
+            else { c.removeAttribute('align'); c.style.textAlign = ''; }
+        });
+        rerender();
+        onInput(vd.getValue());
+    }
+    function toggleCenterSv() {
+        // sv:仅当整行都在光标所在文本节点内时操作(常见段落行);
+        // 跨 marker 行不做(源码模式手改亦可)
+        var el = editorRoot();
+        var sel = window.getSelection();
+        if (!el || !sel.rangeCount) return;
+        var r = sel.getRangeAt(0);
+        var sc = r.startContainer;
+        if (sc.nodeType !== 3) return;
+        var off = r.startOffset;
+        var data = sc.data;
+        var lineStart = data.lastIndexOf('\n', Math.max(0, off - 1)) + 1;
+        var lineEnd = data.indexOf('\n', off);
+        if (lineEnd < 0) lineEnd = data.length;
+        var line = data.slice(lineStart, lineEnd);
+        var newLine, caretCol;
+        if (lineEndsWithCenter(line)) {
+            newLine = line.replace(/[ \t]*<!-- center -->[ \t]*/, '');
+            caretCol = Math.max(0, off - lineStart - (line.length - newLine.length));
+        } else {
+            newLine = line + ' ' + CENTER_MARKER;
+            caretCol = off - lineStart;
+        }
+        var delta = newLine.length - line.length;
+        sc.deleteData(lineStart, lineEnd - lineStart);
+        sc.insertData(lineStart, newLine);
+        var newOff = Math.max(lineStart, Math.min(off + delta, lineStart + newLine.length));
+        var r2 = document.createRange();
+        r2.setStart(sc, newOff);
+        r2.collapse(true);
+        sel.removeAllRanges();
+        sel.addRange(r2);
+        onInput(vd.getValue());
+    }
+    function toggleCenterAtCaret() {
+        if (currentMode === 'sv') { toggleCenterSv(); return; }
+        if (currentMode !== 'ir') return;
+        var sel = window.getSelection();
+        var el = sel.rangeCount ? (sel.getRangeAt(0).startContainer.nodeType === 3
+            ? sel.getRangeAt(0).startContainer.parentElement
+            : sel.getRangeAt(0).startContainer) : null;
+        var cell = el ? el.closest('td,th') : null;
+        if (cell) { toggleTableColCenter(cell); return; }
+        var block = caretBlock();
+        if (!block || !/^(P|H1|H2|H3|H4|H5|H6|LI)$/.test(block.tagName)) {
+            post({ t: 'notice', msg: '光标不在可居中的段落/标题/表格内' });
+            return;
+        }
+        recordMathUndo();
+        var centered = blockEndsWithCenter(block);
+        if (centered) {
+            removeCenterMarker(block);
+            block.style.textAlign = '';
+        } else {
+            var last = null;
+            var wk = contentWalker(block);
+            var n;
+            while ((n = wk.nextNode())) if (n.data.length) last = n;
+            if (last) last.appendData(' ' + CENTER_MARKER);
+            else block.appendChild(document.createTextNode(CENTER_MARKER));
+            block.style.textAlign = 'center';
+        }
+        rerender();
+        applyCenterMarkers();
+        onInput(vd.getValue());
+    }
+    // ── Ctrl+E 居中(实现结束)─────────────────────────────────────
+
     document.addEventListener('keydown', function (e) {
         var k = e.key, c = e.code; // code=物理键位:Shift 不改变(符号键必须用 code 判断)
         var mod = e.ctrlKey || e.metaKey;
@@ -3918,7 +5672,7 @@
                 if (c === 'KeyT') { e.preventDefault(); ins('\n| 表头1 | 表头2 |\n| --- | --- |\n| 内容 | 内容 |\n'); return; }
                 if (c === 'Backslash') { e.preventDefault(); clearFormat(); return; }
                 if (c === 'KeyL') { e.preventDefault(); selectBlockText(); return; }
-                if (c === 'KeyE') { e.preventDefault(); selectBlockText(); return; }
+                if (c === 'KeyE') { e.preventDefault(); toggleCenterAtCaret(); return; }
                 if (c === 'KeyD') { e.preventDefault(); selectWord(); return; }
                 if (c === 'KeyJ') { e.preventDefault(); jumpToSelection(); return; }
                 if (c === 'KeyH') {
@@ -3947,6 +5701,12 @@
             return;
         }
         if (e.altKey && e.shiftKey && c === 'Digit5') { e.preventDefault(); wrapInline('~~'); return; }
+        if (mod && e.altKey && c === 'KeyE') {
+            // 原 Ctrl+E(选中当前块)挪到这里,给 Ctrl+E 居中让位
+            e.preventDefault();
+            selectBlockText();
+            return;
+        }
         if (k === 'F3') { e.preventDefault(); docFind(e.shiftKey ? -1 : 1); return; }
         if (k === 'F9') {
             // 仅裸 F9 打开 AI 面板:带 Ctrl/Alt/Shift 的 F9 属于输入法或其它
@@ -3973,6 +5733,19 @@
         var root = editorRoot();
         if (!root || !root.contains(e.target))
             return;   // 光标不在编辑正文里(比如外部输入框)
+        // 表格内:放行给 Vditor 原生处理 —— Tab 下一格/末格自动追加一行、
+        // Shift+Tab 上一格都是原生能力。此前我们的"插 4 空格"分支把原生
+        // 导航劫持成空格注入(表格里 Tab 没用的根源),而且两套处理叠加时
+        // 一次 Tab 会跳两格
+        var selCellTab = (function () {
+            var s = window.getSelection();
+            if (!s || !s.rangeCount) return null;
+            var sc = s.getRangeAt(0).startContainer;
+            var elc = sc.nodeType === 3 ? sc.parentElement : sc;
+            return elc ? elc.closest('td,th') : null;
+        })();
+        if (selCellTab)
+            return;
         e.preventDefault();
         var NB = String.fromCharCode(160);
         if (!e.shiftKey) {
@@ -4376,6 +6149,7 @@
     document.addEventListener('paste', function (e) {
         var root = editorRoot();
         if (!root || !root.contains(e.target)) return;
+        normalizePasteCaret();   // 根锚点先落回真实块,防插入跳位(含不拦截的默认粘贴)
         suppressUntil = 0;
         // Screenshots may also advertise HTML/text. Prefer actual image bytes
         // before rich-text or LaTeX paste handling can consume the event.
@@ -4406,10 +6180,17 @@
             }
             var normalized = html && window.msLatexPreference
                 ? window.msLatexPreference.normalizeClipboard(raw, preferLatex) : preferredText(raw);
-            if (normalized !== raw || (mathMode === 'mathjax' && raw)) {
+            if (normalized !== raw || (mathMode !== 'markdown' && raw)) {
                 e.preventDefault(); e.stopPropagation();
                 suppressUntil = 0;
+                // 块级内容(表格/多段):HTML2Md 尾部自带 \n,叠上 Vditor 插入
+                // 的拆段空段,粘贴一个表格会凭空多 1-2 行 → 掐头去尾 + 收敛
+                // 单行字面文本(如 shell 管道 "| grep x")不该参与空行收敛
+                var blockPaste = /\n/.test(normalized) && isBlockPaste(normalized);
+                normalized = normalized.replace(/^\n+/, '').replace(/\n+$/, '');
+                var pasteAnchor = blockPaste ? caretBlock() : null;
                 recordMathUndo(); vd.insertMD(normalized); rerender(); recordMathUndo();
+                collapsePasteBlanks(pasteAnchor);
                 onInput(vd.getValue()); return;
             }
         }
@@ -4484,6 +6265,7 @@
         // after parsing succeeds; rollback must restore the old view as well
         // as the source, including its original selection and event handlers.
         var previousNodes = Array.from(root.childNodes), previousRange = null, selection = getSelection();
+        var __blanks = captureBlankLayout();   // Md2VditorIRDOM 吞空段,重建后按快照回插
         if (selection.rangeCount && root.contains(selection.anchorNode)) {
             var oldRange = selection.getRangeAt(0);
             previousRange = [oldRange.startContainer, oldRange.startOffset, oldRange.endContainer, oldRange.endOffset];
@@ -4494,6 +6276,7 @@
             if (codeLangBtn) codeLangBtn.style.display = 'none';
             if (mathPopEl) mathPopEl.hidden = true;
             root.replaceChildren(template.content);
+            rebuildBlanksByPattern(__blanks);
             if (points[0] && points[1]) {
                 var range = document.createRange(); range.setStart(points[0][0], points[0][1]);
                 range.setEnd(points[1][0], points[1][1]);
@@ -4502,7 +6285,7 @@
             if (saved.focused) root.focus({ preventScroll: true });
             clearStaleCaretBookmarks(); syncFrontMatterFlag();
             if (docHost) rewriteAllImgs(root);
-            renderColorTags(); decorateAllCodeBlocks();
+            applyCenterMarkers(); renderColorTags(); decorateAllCodeBlocks();
             Vditor.mathRender(root, { cdn: vd.vditor.options.cdn, math: vd.vditor.options.preview.math });
             window.scrollTo(saved.x, saved.y);
         } catch (error) {
@@ -4552,9 +6335,13 @@
         currentMode = mode;
         activeBlock = null;
         window._msCbEdit = null;
+        aiChainReset(); // 重建编辑器(切源码模式等):旧锚点不可用
         gutterLayer = null;
         hiCol = null;
         hiPre = null;
+        svLineLayer = null;
+        document.body.classList.toggle('ms-mode-sv', mode === 'sv');
+        document.body.classList.toggle('ms-src-plain', svPlain && mode === 'sv');
         hideLangSuggest();
         if (codeLangBtn) codeLangBtn.style.display = 'none';
 
@@ -4587,7 +6374,7 @@
                     footnotes: true,
                     imageCaption: true
                 },
-                math: { engine: mathMode === 'mathjax' ? 'MSMathJax' : 'KaTeX', inlineDigit: true },
+                math: { engine: mathMode !== 'markdown' ? 'MSMathJax' : 'KaTeX', inlineDigit: true },
                 hljs: {
                     // 语言选择由 ms-lang-suggest 负责，禁止内核再生成第二份列表。
                     langs: [],
@@ -4609,7 +6396,7 @@
                 clearStaleCaretBookmarks();
                 vd.clearStack();
                 preserveMathUndo();
-                if (mathMode === 'mathjax') window.msMathRenderer.render(editorRoot());
+                if (mathMode !== 'markdown') window.msMathRenderer.render(editorRoot());
                 document.documentElement.style.setProperty('--ms-font-size', fontSize + 'px');
                 document.documentElement.style.setProperty('--ms-line-height', String(lineHeight));
                 // 初始文档自带 front matter 时标记为合法(输入路径不得回退)
@@ -4634,8 +6421,12 @@
                     });
                 })();
                 if (docHost) rewriteAllImgs(document);
-                renderColorTags();     // 重开文档时把 <font> 标签还原成颜色
+                applyCenterMarkers(); renderColorTags();     // 重开文档时把 <font> 标签还原成颜色
                 ensureHljs();
+                // 仅 IR:sv 模式的行结构是 marker span(换行也是),往里插
+                // <p> 空段会破坏 sv 解析 —— sv→ir 循环切换后表格垮成纯文本
+                if (currentMode === 'ir')
+                    try { restoreBlanksFromMarkdown(value); } catch (e) {}   // 初始 md→DOM 渲染吞空行,按 md 布局回插
                 decorateAllCodeBlocks();
                 pushStats();
                 pushOutline();
@@ -4670,10 +6461,13 @@
     function renderExportHtml() {
         var snapshot = document.createElement('div');
         snapshot.innerHTML = stripColorSpans(vd ? vd.getHTML() : '');
+        // 居中标记 span 是编辑期隐藏用的,导出 HTML 里剥掉(居中已由
+        // 块上的 text-align 内联样式承载)
+        snapshot.querySelectorAll('span[data-ms-center]').forEach(function (s) { s.remove(); });
         var mathOptions = vd ? vd.vditor.options.preview.math : {};
         var exportMathMode = mathMode;
-        var mathReady = exportMathMode === 'mathjax' ? window.msMathRenderer.render(snapshot, true) : Promise.resolve();
-        if (exportMathMode !== 'mathjax') snapshot.querySelectorAll('.language-math').forEach(function (element) {
+        var mathReady = exportMathMode !== 'markdown' ? window.msMathRenderer.render(snapshot, true) : Promise.resolve();
+        if (exportMathMode === 'markdown') snapshot.querySelectorAll('.language-math').forEach(function (element) {
             var source = element.textContent.replace(/\u00a0/g, ' ');
             element.setAttribute('data-math', source);
             try {
@@ -4740,16 +6534,119 @@
             }).catch(function () { /* Keep the resolved URL for the host fallback. */ });
         });
         return Promise.all([mathReady, ...images]).then(function () {
-            return (exportMathMode === 'mathjax' ? '<style>.ms-math-literal{white-space:pre-wrap}</style>'
+            return (exportMathMode !== 'markdown' ? '<style>.ms-math-literal{white-space:pre-wrap}</style>'
                 + window.msMathRenderer.exportStyle() : '') + snapshot.innerHTML;
         });
+    }
+
+    // ------------------------------------------------------------------
+    // 纯文本导出:从渲染 DOM 提取结构化纯文本。
+    // 公式回源 LaTeX(渲染结果不可读),代码块保真,表格用 | 分隔,
+    // 标题以下划线分层,列表/任务/引用/嵌套结构完整保留。
+    // ------------------------------------------------------------------
+    function renderExportText() {
+        var holder = document.createElement('div');
+        holder.innerHTML = stripColorSpans(vd ? vd.getHTML() : '');
+        // 居中标记在纯文本导出里是噪音,剥掉(span 文本)
+        holder.querySelectorAll('span[data-ms-center]').forEach(function (s) { s.remove(); });
+        // 公式回源:getHTML 里的 .language-math 就是 LaTeX 源文本,补回定界符。
+        // 显示/行内判定:markdown 模式看元素形态,mathjax/dual 模式带
+        // data-ms-math-display 标记
+        Array.prototype.forEach.call(holder.querySelectorAll('.language-math'), function (el) {
+            var source = (el.getAttribute('data-math') || el.textContent || '').trim();
+            var display = el.tagName === 'DIV'
+                || !!(el.parentElement && el.parentElement.tagName === 'PRE')
+                || el.getAttribute('data-ms-math-display') === 'true';
+            el.textContent = display ? '\n$$\n' + source + '\n$$\n' : '$' + source + '$';
+        });
+        var out = [];
+        function inlineText(el) {
+            var text = '';
+            for (var n = el.firstChild; n; n = n.nextSibling) {
+                if (n.nodeType === 3) text += n.nodeValue;
+                else if (n.nodeType === 1) {
+                    if (n.tagName === 'IMG') text += n.getAttribute('alt') || '';
+                    else if (n.tagName === 'BR') text += '\n';
+                    else text += inlineText(n);
+                }
+            }
+            return text.replace(/\u00a0/g, ' ');
+        }
+        function emit(el, indent) {
+            var tag = el.tagName;
+            if (tag === 'UL' || tag === 'OL') {
+                var index = 0;
+                Array.prototype.forEach.call(el.children, function (li) {
+                    if (li.tagName !== 'LI') return;
+                    var mark;
+                    var box = li.firstElementChild;
+                    if (box && box.tagName === 'INPUT' && box.type === 'checkbox')
+                        mark = (box.checked ? '[x] ' : '[ ] ');
+                    else if (tag === 'OL')
+                        mark = (++index) + '. ';
+                    else
+                        mark = '- ';
+                    // 本项内联内容:先把嵌套列表摘出来再取文本,层级不重复。
+                    // 必须先快照:children 是活集合,边遍历边 remove 会让
+                    // 索引左移、漏掉后续的嵌套列表
+                    var nested = [];
+                    Array.prototype.slice.call(li.children).forEach(function (c) {
+                        if (c.tagName === 'UL' || c.tagName === 'OL') { nested.push(c); c.remove(); }
+                    });
+                    out.push(indent + mark + inlineText(li).trim());
+                    nested.forEach(function (n) { emit(n, indent + '  '); });
+                });
+                return;
+            }
+            if (tag === 'BLOCKQUOTE') {
+                Array.prototype.forEach.call(el.children, function (child) {
+                    var start = out.length;
+                    emit(child, indent);
+                    for (var i = start; i < out.length; i++) out[i] = '> ' + out[i];
+                });
+                return;
+            }
+            if (tag === 'PRE') {
+                out.push(indent + (el.textContent || ''));
+                return;
+            }
+            if (tag === 'TABLE') {
+                Array.prototype.forEach.call(el.querySelectorAll('tr'), function (tr, i) {
+                    var cells = [];
+                    Array.prototype.forEach.call(tr.children, function (cell) {
+                        cells.push(inlineText(cell).trim().replace(/\n/g, ' '));
+                    });
+                    out.push(indent + cells.join(' | '));
+                    if (i === 0 && tr.parentElement.tagName === 'THEAD')
+                        out.push(indent + '──────────────────');
+                });
+                return;
+            }
+            if (tag === 'HR') { out.push(indent + '──────────────────'); return; }
+            if (/^H[1-6]$/.test(tag)) {
+                var text = inlineText(el).trim();
+                if (!text) return;
+                out.push(indent + text);
+                var barChar = tag === 'H1' ? '═' : tag === 'H2' ? '─' : '';
+                if (barChar) {
+                    var width = Math.min(Math.max(text.replace(/[^\x00-\xff]/g, 'xx').length, 8), 48);
+                    out.push(indent + new Array(width + 1).join(barChar));
+                }
+                return;
+            }
+            var line = inlineText(el).replace(/[ \t]+\n/g, '\n').trim();
+            if (line) out.push(indent + line);
+        }
+        Array.prototype.forEach.call(holder.children, function (el) { emit(el, ''); });
+        // ZWSP 是 IR 的渲染伪影,不该出现在纯文本里
+        return out.join('\n').replace(/\u200b/g, '');
     }
 
     // C++ -> JS 暴露的桥接口(全部经过初始化门)
     // ------------------------------------------------------------------
     var impl = {
         setMathMode: function (mode) {
-            var next = mode === 'mathjax' ? 'mathjax' : 'markdown';
+            var next = ['mathjax', 'dual'].indexOf(mode) >= 0 ? mode : 'markdown';
             if (next === mathMode) return;
             var saved;
             try {
@@ -4768,7 +6665,7 @@
             var previous = mathMode, previousEngine = vd.vditor.options.preview.math.engine;
             try {
                 window.msMathMode.setMode(next);
-                vd.vditor.options.preview.math.engine = next === 'mathjax' ? 'MSMathJax' : 'KaTeX';
+                vd.vditor.options.preview.math.engine = next !== 'markdown' ? 'MSMathJax' : 'KaTeX';
                 window.msMathRenderer.invalidate();
                 if (currentMode === 'ir') applyMathView(saved);
             } catch (error) {
@@ -4780,7 +6677,7 @@
             }
             mathMode = next;
             vd.vditor.undo.msMathViewChanged = true;
-            if (next === 'mathjax') preferLatex = false;
+            if (next !== 'markdown') preferLatex = false;
             latexBefore = null; clearTimeout(latexTimer);
             lastValue = saved.source;
         },
@@ -4789,17 +6686,27 @@
             var source=vd.getValue(), converted=window.msLatexPreference.normalize(source);
             if(source===converted) { notice('未发现需要转换的公式');return; }
             if (!recordCodeUndo()) { notice('无法记录撤销状态，已取消转换'); return; }
+            var __blanks = captureBlankLayout();   // setValue 吞空行,先留快照
             suppressUntil=0;vd.setValue(converted,false);clearStaleCaretBookmarks();
+            rebuildBlanksByPattern(__blanks);
             decorateMathBlocks();recordMathUndo();onInput(vd.getValue());
             notice('公式已修复，可撤销本次转换');
         },
         setPreferLatex: function (enabled) {
-            preferLatex = mathMode !== 'mathjax' && !!enabled;
+            preferLatex = mathMode === 'markdown' && !!enabled;
             latexBefore = null; clearTimeout(latexTimer);
         },
         setContent: function (md) {
             pendingImages = Object.create(null);
             contextMathBlock = null;
+            aiChainReset();
+            // 清扫必须在账本复位之后:删除空标题会移除 marker 文本,写入
+            // 期间做会让 segStart/offset 与 DOM 内容长度错位,后续重绘删错
+            if (currentMode !== 'sv') {
+                try { aiSweepEmptyBlocks(); } catch (eS) {}
+                setTimeout(function () { if (!aiChain.active) { try { aiSweepEmptyBlocks(); } catch (e1) {} } }, 850);
+                setTimeout(function () { if (!aiChain.active) { try { aiSweepEmptyBlocks(); } catch (e2) {} } }, 1700);
+            } // 整篇替换:旧的写入锚点已失效
             if (!vd) return;
             codeInputComposing = false;
             resetLangPicker();
@@ -4811,19 +6718,24 @@
             lastValue = (md == null ? '' : String(md));
             try { vd.setValue(lastValue, false); }
             catch (e) { /* 忽略 */ }
-            // 加载自带 front matter 的文档:标记为合法,输入路径不得回退
+            // 加载自带 front matter 的文档:标记为合法,输入路径不回退
             fmHadBefore = /^---[ \t]*\r?\n[\s\S]*\r?\n---[ \t]*(\r?\n|$)/.test(lastValue);
+            fmExisted = fmHadBefore;   // 跨文档泄漏:换文档必须重置"已认可"
             clearStaleCaretBookmarks();
             vd.clearStack();
+            // 仅 IR(同 createEditor:sv 行结构是 marker span,禁插 <p> 空段)
+            if (currentMode === 'ir')
+                try { restoreBlanksFromMarkdown(lastValue); } catch (e) {}   // setValue 吞空行,按 md 布局回插
             setTimeout(function () {
                 pushStats();
                 pushOutline();
-                pushFirstLine();   // 程序设值也更新默认文件名候选
-                if (docHost) rewriteAllImgs(document);
-                renderColorTags();   // 正文里的 <font> 标签渲染成真颜色
-                decorateAllCodeBlocks();   // setValue 重渲染后重挂行号
-            }, 50);
-        },
+                 pushFirstLine();   // 程序设值也更新默认文件名候选
+                 if (docHost) rewriteAllImgs(document);
+                 applyCenterMarkers(); renderColorTags();   // 正文里的 <font> 标签渲染成真颜色
+                 decorateAllCodeBlocks();   // setValue 重渲染后重挂行号
+                 svRenderLineNos();   // 整篇替换:行号重算重摆
+             }, 50);
+         },
 
         restoreContent: function (md, revision) {
             impl.setContent(md);
@@ -4831,7 +6743,11 @@
         },
 
         requestContent: function (request) {
-            post({ t: 'content', md: stripColorSpans(vd ? vd.getValue() : ''), rev: rev, request: request || 0 });
+            // NBSP(U+00A0)→普通空格:编辑器内部用 NBSP 缩进是为了绕开 Lute
+            // 渲染吞空格,但它绝不能落盘 —— 存进 .md 的 NBSP 复制到终端/
+            // Python/YAML 会以"隐形字符"报错。落盘一律还原为普通空格
+            // (编辑器 DOM 不动,仅保存载荷转换)
+            post({ t: 'content', md: stripColorSpans(vd ? vd.getValue() : '').replace(/\u00a0/g, ' '), rev: rev, request: request || 0 });
         },
 
         // 导出用:渲染后的 HTML(含公式/图表的最终形态)
@@ -4844,6 +6760,20 @@
                 post({ t: 'jserror', msg: String(error), src: 'export' });
                 notice('导出渲染失败，请重试');
             });
+        },
+
+        // 纯文本导出:结构化提取(公式回源 LaTeX,代码保真)
+        requestText: function (request) {
+            var text = '';
+            try {
+                text = renderExportText();
+            } catch (error) {
+                post({ t: 'exportError', request: request || 0 });
+                post({ t: 'jserror', msg: String(error), src: 'exportText' });
+                notice('纯文本导出失败，请重试');
+                return;
+            }
+            post({ t: 'text', text: text, request: request || 0 });
         },
 
         // 切换标签时由 C++ 调用:刷新统计与大纲
@@ -4910,13 +6840,16 @@
                 var selection = window.getSelection();
                 selection.removeAllRanges(); selection.addRange(pending.range);
             }
+            normalizePasteCaret();   // 恢复的选区若是根锚点,先落回真实块再插图
             // ![image-20260916100852457](./assets/image-20260916100852457.png)
             var base = String(rel).split('/').pop().replace(/\.[^.]+$/, '');
             // Explicit user paste must be dirty even immediately after loading.
             suppressUntil = 0;
             recordMathUndo();
+            var imgAnchor = caretBlock();
             vd.insertMD('\n![' + base + '](' + rel + ')\n');
             rerender();
+            collapsePasteBlanks(imgAnchor);   // 图片粘贴同样收敛拆段空段
             // Resolve the document host before the snapshot, so the observer
             // does not create an extra undo step containing only a URL change.
             rewriteAllImgs(editorRoot());
@@ -5046,6 +6979,12 @@
             scheduleGutters();
         },
 
+        // 表格样式:开 = 经典表格(占满宽度/等宽列/清晰边框,默认);
+        // 关 = 保留 Vditor 原有渲染(内容撑宽 + 横向滚动)
+        setTableStyle: function (on) {
+            document.body.classList.toggle('ms-table-classic', !!on);
+        },
+
         // 本文档默认代码语言(C++ 按路径持久化,标签页各自独立)
         setDocLang: function (lang) {
             docLang = String(lang || '');
@@ -5066,7 +7005,43 @@
             typewriter = !!on;
         },
 
+        // 纯源码模式:同一个 sv 编辑器底座,但隐藏对照预览、源码占满
+        // 全宽(只看/改源码,不对照)。与「切换源码模式」(分屏对照)是
+        // 两个独立入口,互不影响
+        setPlainSource: function (on) {
+            on = !!on;
+            if (on === svPlain) {
+                post({ t: 'mode', value: svPlain ? 'src' : currentMode });
+                return;
+            }
+            if (on) {
+                svPlainFrom = currentMode;
+                if (currentMode !== 'sv') {
+                    var value = '';
+                    try { value = stripColorSpans(vd ? vd.getValue() : ''); } catch (e) { value = ''; }
+                    lastValue = value;
+                    svPlain = true;
+                    createEditor('sv', value);
+                } else {
+                    svPlain = true;
+                }
+            } else {
+                svPlain = false;
+                var back = svPlainFrom === 'sv' ? 'sv' : 'ir';
+                if (currentMode !== back) {
+                    var value2 = '';
+                    try { value2 = stripColorSpans(vd ? vd.getValue() : ''); } catch (e) { value2 = ''; }
+                    lastValue = value2;
+                    createEditor(back, value2);
+                }
+            }
+            document.body.classList.toggle('ms-src-plain', svPlain);
+            post({ t: 'mode', value: svPlain ? 'src' : currentMode });
+        },
+
         toggleMode: function () {
+            // 纯源码开着时,Ctrl+/ 先退纯源码(回到进入前的模式)
+            if (svPlain) { impl.setPlainSource(false); return; }
             var next = currentMode === 'ir' ? 'sv' : 'ir';
             // 切换前从 DOM 提取一次真实内容(此时 src 可能已被改写,
             // 落盘时由 C++ 还原为绝对路径);上色 span 要剥掉,否则会被
@@ -5106,23 +7081,435 @@
 
         insertText: function (text) {
             suppressUntil = 0;
-            if (insertMathSource(String(text))) return;
-            if (insertCodeSource(String(text))) return;
+            var src = String(text == null ? '' : text);
+            // AI 链路内(worker 已发 writeBegin):统一走 chunk 的原始文本插入。
+            // 不能走 vd.insertMD —— insertMD 之后光标停在标题/段落的文末,
+            // 下一次 insertMD 会把新段落并进同一个标题("# 石鼓书院石鼓书院…")
+            if (aiChain.active && currentMode === 'ir') {
+                // AI 链路内(worker 已发 writeBegin):统一走 chunk 的原始
+                // 文本插入 + spin 成块。不能走 vd.insertMD —— insertMD 用的是
+                // Vditor 内部光标,会把新段落并进上一块/落到文末,顺序错乱。
+                impl.aiWriteChunk(src);
+                return;
+            }
+            // 链路激活时先用锚点落位:Vditor 重渲染后活动光标不可信,
+            // 连续 Insert 靠偏移续写,顺序才不会倒灌到文首
+            var chained = aiChainPlaceCaret ? (aiChain.active && aiChainPlaceCaret()) : false;
+            if (!chained) normalizePasteCaret();   // 非链路插入:根锚点先落回真实块
+            var startPos = chained ? aiChain.offset : -1;
+            // DOM 真值记账:插完后按"插入点之后的内容长度不变量"反推真实
+            // 落点 —— insertMD/IR 解析会吸收 markdown 标记,按 src.length
+            // 记账会漂移(后面的内容写到前面)
+            var lenBefore = chained ? contentLength(editorRoot()) : -1;
+            if (insertMathSource(src)) { if (chained) { aiChainAdvanceDom(startPos, lenBefore); aiChainCorrectAfter(src); } return; }
+            if (insertCodeSource(src)) { if (chained) { aiChainAdvanceDom(startPos, lenBefore); aiChainCorrectAfter(src); } return; }
             var codeTarget = preferLatex && currentMode === 'ir' ? currentCodeBlock() : null;
             var beforeCode = codeTarget ? blockMarkdown(codeTarget) : null;
             if (vd) {
-                var normalized = currentCodeBlock() ? String(text) : preferredText(String(text));
-                // AI supplies Markdown even when no delimiter needed rewriting.
-                // insertValue treats complete blocks as literal editor text.
-                if (!currentCodeBlock()) { recordMathUndo(); vd.insertMD(normalized); }
-                else vd.insertValue(String(text), true);
+                var normalized = currentCodeBlock() ? src : preferredText(src);
+                aiWriting = true;
+                try {
+                    if (!currentCodeBlock()) { recordMathUndo(); insertMarkdownSafe(normalized); }
+                    else vd.insertValue(src, true);
+                } finally { aiWriting = false; }
             }
-            if (codeTarget && convertEditedLatexBlock(beforeCode, codeTarget)) return;
+            if (codeTarget && convertEditedLatexBlock(beforeCode, codeTarget)) {
+                if (chained) aiChainAdvanceDom(startPos, lenBefore);
+                return;
+            }
             // AI 插入后强制重渲染:insertValue 对 **x** 围栏等 markdown
             // 的 IR 解析有光标位置依赖,补一拍 input 事件确保生效
             rerender();
             recordMathUndo();
             if (vd) onInput(vd.getValue());
+            if (chained) { aiChainAdvanceDom(startPos, lenBefore); aiChainCorrectAfter(src); }
+        },
+
+        // ---------- AI 写入链路(宿主每轮开始/流式增量/结束时调用) ----------
+        aiWriteBegin: function () {
+            // 同一次用户请求内的多轮工具调用继续沿用锚点;文档被替换时
+            // (setContent/重建编辑器)已显式复位。新一轮:光标跟随恢复
+            if (aiChain.active) return;
+            aiChainUserMoved = false;
+            // 源码模式是可编辑 <pre>(v.d. .vditor-sv):没有 IR 块,但文本
+            // 节点/选区记账同一套;不塞占位段
+            if (currentMode === 'sv') {
+                var sroot = editorRoot();
+                var spos = contentOffsetAtCaret();
+                if (spos < 0) spos = sroot ? contentLength(sroot) : 0;
+                aiChain = { active: true, offset: spos, tail: '', segStart: spos, segLen: 0,
+                    buffered: '', tailP: null, pendingTableRender: false, segBlocks: [],
+                    doneSegments: [], pendingRepairs: [], svStart: spos,
+                    turnStart: spos, turnDoneFrom: 0,
+                    // 源码模式撤销本轮用整值快照:sv 的插入位置/序列化不可靠,
+                    // 精确范围回退容易误删(文本节点结构由 Vditor 重组)
+                    svSnapshot: vd ? vd.getValue() : '' };
+                return;
+            }
+            var root = editorRoot();
+            // 空文档(全新未命名/只有空白)没有任何文本节点:contentRangeBetween
+            // 无处可锚,后续每个 chunk 都会静默丢弃 —— AI 报告"已写入 N 字",
+            // 文档却始终空白。先补一个可写的空段落再确立锚点
+            if (root && contentLength(root) === 0) {
+                var p = document.createElement('p');
+                p.setAttribute('data-block', '0');
+                // 与 Vditor 自身空段一致用零宽空格占位:裸空文本节点
+                // 会让 input 重解析把整段当空块丢弃
+                p.appendChild(document.createTextNode('​'));
+                root.appendChild(p);
+                try {
+                    var r0 = document.createRange();
+                    r0.setStart(p.firstChild, 0);
+                    r0.collapse(true);
+                    var s0 = window.getSelection();
+                    s0.removeAllRanges();
+                    s0.addRange(r0);
+                    if (vd) vd.focus({ preventScroll: true });
+                } catch (e0) { /* 选区失败不阻塞写入 */ }
+            }
+            var pos = contentOffsetAtCaret();
+            if (pos < 0 || !root) pos = root ? contentLength(root) : 0;
+            aiChain = { active: true, offset: pos, tail: '', segStart: pos, segLen: 0, buffered: '', tailP: null, pendingTableRender: false, segBlocks: [], doneSegments: [], pendingRepairs: [], turnStart: pos, turnDoneFrom: 0 };
+        },
+
+        // 流式增量:在锚点处按纯文本追加(随后由 input 事件驱动 IR 解析)
+        aiWriteChunk: function (chunk) {
+            chunk = String(chunk == null ? '' : chunk);
+            if (!chunk || !vd) return;
+            if (!aiChain.active) impl.aiWriteBegin();
+            if (!aiChain.active) return;
+            // 源码模式(sv <pre>):普通文本插入,按段起点+已插长度记账
+            if (currentMode === 'sv') {
+                aiChain.buffered = (aiChain.buffered || '') + chunk;
+                aiChain.offset = aiChain.segStart + aiChain.buffered.length;
+                impl.insertText(chunk);
+                return;
+            }
+            aiChain.buffered = (aiChain.buffered || '') + chunk;
+            // 表格行未收尾时暂停逐 chunk 重绘(重建未完成的表格会留下空壳);
+            // 表格结束(后接空行+正文)后恢复实时重绘 —— 旧实现"本段出现过
+            // 一次 | 就冻结到段末",长表格段整段不输出,像卡死
+            if (bufferedEndsInTable(aiChain.buffered)) {
+                aiChain.pendingTableRender = true;
+                return;
+            }
+            aiChain.pendingTableRender = false;
+            // 段内整段重绘:把本段已积累的 Markdown 重新 insertMD 一次。
+            // 逐 chunk 原始文本追加在块边界上不可靠 —— 下一段会并进
+            // 上一块的标题/列表文本(IR spin 只在块内解析)。整段重绘
+            // 保证任何前缀(空行与 # 标记)每次都按 Markdown 成块。
+            impl.aiChainRenderSegment();
+        },
+
+        // 段内重绘:删掉本段旧 DOM → 在段起点插入完整 buffered Markdown
+        aiChainRenderSegment: function () {
+            if (!aiChain.active || !vd || currentMode === 'sv') return;
+            var root = editorRoot();
+            if (!root) return;
+            // 上一拍插入的本段块级元素先整体移除(文本范围删不掉 hr 等
+            // 无文本节点/结构块的壳),再按文本范围删残留
+            aiChainDropSegBlocks();
+            var total = contentLength(root);
+            var segStart = Math.max(0, Math.min(aiChain.segStart >= 0 ? aiChain.segStart : aiChain.offset, total));
+            var segEnd = Math.max(segStart, Math.min(aiChain.offset, total));
+            aiWriting = true;
+            // 用户已在流式期间主动移动光标/点击别处(aiChainUserMoved):
+            // 写入照常在锚点进行,但选区与视口不再被劫持 —— 记录现场,
+            // 渲染完成后恢复用户的选区与滚动位置。原实现每 chunk 都把
+            // 选区拽回写入点,用户"点开别处边看边等"下一拍又被拉回来
+            var keepSel = null, keepX = 0, keepY = 0;
+            if (aiChainUserMoved) {
+                try {
+                    var ks = window.getSelection();
+                    if (ks && ks.rangeCount > 0) {
+                        keepSel = [];
+                        for (var kr = 0; kr < ks.rangeCount; ++kr)
+                            keepSel.push(ks.getRangeAt(kr).cloneRange());
+                    }
+                    keepX = window.scrollX || window.pageXOffset || 0;
+                    keepY = window.scrollY || window.pageYOffset || 0;
+                } catch (eK) { keepSel = null; }
+            }
+            try {
+                clearStaleCaretBookmarks();
+                var useTail = false;
+                if (segEnd > segStart) {
+                    var range = contentRangeBetween(segStart, segEnd);
+                    if (range) {
+                        var sel = window.getSelection();
+                        sel.removeAllRanges();
+                        sel.addRange(range);
+                        var okDel = false;
+                        try { okDel = document.execCommand('delete'); } catch (e) {}
+                        if (!okDel) { try { range.deleteContents(); } catch (e2) {} }
+                    }
+                } else if (aiChain.tailP && aiChain.tailP.isConnected) {
+                    // 新段起点恰好落在上一块末尾(heading 文本内):直接
+                    // insertMD 会把新段并进标题。改用段边界准备好的空段落
+                    var tpr2 = document.createRange();
+                    tpr2.selectNodeContents(aiChain.tailP);
+                    tpr2.collapse(false);
+                    var tps2 = window.getSelection();
+                    tps2.removeAllRanges();
+                    tps2.addRange(tpr2);
+                    useTail = true;
+                }
+                if (!useTail) placeCaretAtContentOffset(segStart);
+                var md = preferredText(aiChain.buffered);
+                // 渲染前掐掉尾部空白段:拖尾换行会被 insertMD 变成额外空段,
+                // 段边界再补续写空段后就多出空行
+                md = String(md).replace(/\s+$/, '');
+                var beforeBlocks = aiChainSnapshotBlocks();
+                if (md && md.trim()) { recordMathUndo(); insertMarkdownSafe(md); }
+                // 记下本拍插入的顶层块,下一拍重绘时整体移除
+                aiChain.segBlocks = aiChainTakeNewBlocks(beforeBlocks);
+                aiChain.segBlocks = aiChainCleanEmptyBlocks(aiChain.segBlocks);
+                // insertMD 会把内容插在续写空段之前,空段留成多余空行:
+                // 渲染完立即清掉空的 AI 续写段,下一段再由 aiWriteSegment 补
+                try {
+                    var tails = root.querySelectorAll('p[data-ai-tail="1"]');
+                    for (var ti2 = 0; ti2 < tails.length; ++ti2) {
+                        if (!(tails[ti2].textContent || '').trim()) tails[ti2].remove();
+                    }
+                    if (aiChain.tailP && !aiChain.tailP.isConnected) aiChain.tailP = null;
+                } catch (eTl) {}
+                aiChain.segStart = segStart;
+                // 段尾定位:D vditor 失焦时 wbr 光标会被重置到文首,
+                // 不能再信 contentOffsetAtCaret —— 找到最后一个以本段
+                // 尾部文本结尾的顶层块,用它的"块尾内容偏移"当段尾。
+                var tailProbe = aiChain.buffered.replace(/\s+$/, '');
+                var probeRaw = tailProbe.length > 48 ? tailProbe.slice(-48) : tailProbe;
+                // 表格的 textContent 不含 | - 换行,原始后缀永远匹配不上;
+                // 再用"去掉 Markdown 标记/空白"的归一化后缀兜底
+                var probeNorm = contentProbeSuffix(tailProbe);
+                var endBlock = null;
+                if (probeRaw) {
+                    var kids = root.children;
+                    for (var ki = kids.length - 1; ki >= 0; --ki) {
+                        var ktxt = (kids[ki].textContent || '').replace(/\s+$/, '');
+                        var hitRaw = !!probeRaw && ktxt.slice(-probeRaw.length) === probeRaw;
+                        var hitNorm = !!probeNorm
+                            && contentProbeSuffix(ktxt).slice(-probeNorm.length) === probeNorm;
+                        if (hitRaw || hitNorm) { endBlock = kids[ki]; break; }
+                    }
+                }
+                var blockEnd = endBlock ? contentOffsetOfBlockEnd(endBlock) : -1;
+                // 后缀探针匹配不上(结构块/特殊符号)时,以本拍插入的最后一个
+                // 顶层块为准 - insertMD 后的光标不保证停在插入内容末尾,
+                // 信光标会把下一段插到表格/代码块前面(表格被推到文末)
+                if (blockEnd < segStart && aiChain.segBlocks && aiChain.segBlocks.length) {
+                    var lastBlk = aiChain.segBlocks[aiChain.segBlocks.length - 1];
+                    if (lastBlk && lastBlk.isConnected)
+                        blockEnd = contentOffsetOfBlockEnd(lastBlk);
+                }
+                if (blockEnd >= segStart) {
+                    aiChain.offset = blockEnd;
+                } else {
+                    var caretPos = contentOffsetAtCaret();
+                    aiChain.offset = Math.max(segStart, caretPos >= 0 ? caretPos : segStart + aiChain.buffered.length);
+                }
+                aiChain.segLen = Math.max(0, aiChain.offset - aiChain.segStart);
+                rerender();
+                recordMathUndo();
+                if (vd) onInput(vd.getValue());
+                aiChainRefreshSegBlocks(beforeBlocks);
+                // 恢复用户现场:选区节点若已被本轮重渲染替换(断连)则丢弃
+                // 该 range —— 至少视口回到用户离开时的位置,光标不再停在
+                // AI 写入点上
+                if (keepSel) {
+                    try {
+                        var rs2 = window.getSelection();
+                        rs2.removeAllRanges();
+                        for (var rr2 = 0; rr2 < keepSel.length; ++rr2) {
+                            if (keepSel[rr2].startContainer
+                                && keepSel[rr2].startContainer.isConnected)
+                                rs2.addRange(keepSel[rr2]);
+                        }
+                        window.scrollTo(keepX, keepY);
+                    } catch (eR2) {}
+                }
+            } finally { aiWriting = false; }
+        },
+
+        // 工具调用结束:流式文本与模型最终参数不一致时整段修复为最终 Markdown
+        aiWriteRepair: function (finalText) {
+            if (!aiChain.active) return;
+            finalText = String(finalText == null ? '' : finalText);
+            if (currentMode === 'sv') {
+                if (!finalText) aiChainCancelTurn();   // 源码模式:撤销本轮
+                return;                               // sv 无 IR 段可修复
+            }
+            // 空串 = 撤销本轮(网络失败自动重试):必须真的删掉已流出的内容,
+            // 否则重试会把同一段再写一遍(旧实现直接 return,半截内容留在
+            // 文档里,重试后双份/错位)
+            if (!finalText) { aiChainCancelTurn(); return; }
+            // 多 Insert 调用:前一段的修复迟到了(该段已在流式槽位切换时
+            // 定稿),不能套用当前段的 buffered/pendingTableRender —— 否则
+            // 会用前一段文本顶掉后一段还没渲染的内容。先按内容匹配认领
+            var cur = String(aiChain.buffered || '').replace(/\s+$/, '');
+            var fin = finalText.replace(/\s+$/, '');
+            var curRelated = !!cur && !!fin
+                && (fin === cur || fin.indexOf(cur) === 0 || cur.indexOf(fin) === 0);
+            if (finalText && !curRelated && aiChainFindDoneSegment(finalText)) {
+                aiChainQueueDoneRepair(finalText);
+                return;
+            }
+            // 段内表格尚未渲染(被推迟到段末):修复用最终文本一次性渲染
+            if (aiChain.pendingTableRender) {
+                aiChain.pendingTableRender = false;
+                if (finalText) aiChain.buffered = finalText;
+                if (aiChain.buffered) impl.aiChainRenderSegment();
+                return;
+            }
+            // chunk 路径每次都已按 buffered 整段重绘:内容一致时无事可做
+            if (!finalText || String(aiChain.buffered) === finalText) {
+                if (finalText) aiChain.buffered = finalText;
+                return;
+            }
+            // 本段已在前一次段边界定稿(多 Insert 调用):修复不能动当前段,
+            // 记下来轮末按内容匹配整段替换
+            if (aiChain.segLen <= 0) {
+                aiChainQueueDoneRepair(finalText);
+                return;
+            }
+            var total = contentLength(editorRoot());
+            // IR spin 是异步的:记账时 DOM 还没重组,offset 可能比最终内容
+            // 长几字符(换行被吸收)。钳到总长,否则 contentRangeBetween
+            // 返回 null —— 删除落空、insertMD 又整段追加,内容双份
+            var segEnd = Math.min(aiChain.offset, total);
+            // 段起点用记账值,不能由 segEnd - segLen 反推:segEnd 被钳短时
+            // 反推会把起点一起前移,删除范围连带吃掉前面的正文
+            var segStart = Math.max(0, Math.min(aiChain.segStart, segEnd));
+            if (contentSlice(segStart, segEnd) === finalText) {
+                aiChain.offset = segEnd;
+                aiChain.segStart = segStart;
+                return;
+            }
+            // 上一拍插入的结构块(hr/表格/代码块)先整体移除:文本范围删除
+            // 删不掉它们,留着会在末尾叠出一串空壳
+            aiChainDropSegBlocks();
+            total = contentLength(editorRoot());
+            segEnd = Math.max(segStart, Math.min(aiChain.offset, total));
+            aiWriting = true;
+            try {
+                clearStaleCaretBookmarks();
+                recordMathUndo();
+                // 同 aiWriteChunk:先保证编辑器持焦,删除/替换才不会静默失败
+                var eroot = editorRoot();
+                if (eroot && !eroot.contains(document.activeElement))
+                    eroot.focus({ preventScroll: true });
+                var range = contentRangeBetween(segStart, segEnd);
+                if (!range) return;   // 记账失效:宁可不动,绝不双写
+                var sel = window.getSelection();
+                sel.removeAllRanges();
+                sel.addRange(range);
+                var okDel = false;
+                try { okDel = document.execCommand('delete'); } catch (e) {}
+                if (!okDel) { try { range.deleteContents(); } catch (e2) {} }
+                placeCaretAtContentOffset(segStart);
+                var beforeBlocks = aiChainSnapshotBlocks();
+                if (finalText && vd) { recordMathUndo(); insertMarkdownSafe(finalText); aiChain.buffered = finalText; }
+                aiChain.segBlocks = aiChainTakeNewBlocks(beforeBlocks);
+                aiChain.segBlocks = aiChainCleanEmptyBlocks(aiChain.segBlocks);
+                // 统一 Markdown 插入后光标在块内:补续写空段作为下一段落点
+                aiChain.tailP = aiChainTailAtOffset(segStart);
+                // insertMD 会把内容插在续写空段之前,空段留成多余空行:
+                // 渲染完立即清掉空的 AI 续写段,下一段再由 aiWriteSegment 补
+                try {
+                    var tails = eroot.querySelectorAll('p[data-ai-tail="1"]');
+                    for (var ti2 = 0; ti2 < tails.length; ++ti2) {
+                        if (!(tails[ti2].textContent || '').trim()) tails[ti2].remove();
+                    }
+                    if (aiChain.tailP && !aiChain.tailP.isConnected) aiChain.tailP = null;
+                } catch (eTl) {}
+                aiChain.segStart = segStart;
+                var caretPos = contentOffsetAtCaret();
+                aiChain.offset = caretPos >= 0 ? caretPos : segStart + finalText.length;
+                aiChain.tail = finalText.replace(/\s+$/, '').slice(-64);
+                aiChain.segLen = Math.max(0, aiChain.offset - aiChain.segStart);
+                rerender();
+                recordMathUndo();
+                if (vd) onInput(vd.getValue());
+                aiChainRefreshSegBlocks(beforeBlocks);
+            } finally { aiWriting = false; }
+        },
+
+        // 工具调用段边界:上一段已定稿,把"本段流式起点"归零 —— 此后
+        // aiWriteRepair 只覆盖下一段,不会把同一轮里之前调用写的内容一并替换
+        // 新一轮 LLM 轮次开始:记录本轮内容起点。本轮失败时只撤到这里,
+        // 前面轮次已执行的插入内容保持不动(与对话历史一致)
+        aiWriteTurnStart: function () {
+            if (!aiChain.active) return;
+            if (currentMode === 'sv') {
+                aiChain.svSnapshot = vd ? vd.getValue() : '';
+                aiChain.svStart = aiChain.offset;
+                return;
+            }
+            aiChain.turnStart = Math.max(0, aiChain.segStart >= 0 ? aiChain.segStart : aiChain.offset);
+            aiChain.turnDoneFrom = (aiChain.doneSegments || []).length;
+        },
+
+        aiWriteSegment: function () {
+            if (!aiChain.active) return;
+            // 源码模式:textarea 没有 IR 块/续写段,只重置记账(文本已插入)
+            if (currentMode === 'sv') {
+                aiChain.segStart = aiChain.offset;
+                aiChain.segLen = 0;
+                aiChain.buffered = '';
+                return;
+            }
+            // 段内有未渲染的表格:段末一次性渲染(唯一一次整段插入,
+            // 不会产生残留壳)
+            if (aiChain.pendingTableRender && aiChain.buffered) {
+                aiChain.pendingTableRender = false;
+                impl.aiChainRenderSegment();
+            }
+            // 段边界只重置记账。不做整段替换:replace 会在标题内部留光标,
+            // 下一段再把内容并进同一块(多段文档结构错乱的根源)。
+            // 段内的半截标记交由轮末 aiWriteFinish 统一修复。
+            aiChainFinishSegment();   // 记住本段块与流式原文,供迟到的修复匹配
+            aiChain.segStart = aiChain.offset;
+            aiChain.segLen = 0;
+            aiChain.buffered = '';
+            aiChain.segBlocks = [];   // 段已定稿:结构块转为正文,不再回收
+            // 段尾块之后补空段落:下一段(通常是下一个 Insert 调用)从这里
+            // 另起一块,而不是并进上一段的标题/列表
+            try { aiChain.tailP = aiChainTailAtOffset(aiChain.offset); } catch (eSeg) { aiChain.tailP = null; }
+
+        },
+
+        aiWriteFinish: function () {
+            // 段内表格若还没到段边界(流式中断/单次 Insert):收尾补渲染
+            if (aiChain.active && currentMode !== 'sv' && aiChain.pendingTableRender && aiChain.buffered) {
+                aiChain.pendingTableRender = false;
+                impl.aiChainRenderSegment();
+            }
+            // 前几段迟到的"最终参数修复":此刻后续段已定稿、偏移记账不再
+            // 使用,按内容匹配整段替换最安全(放在前面会在中途打乱 segStart)
+            if (aiChain.active && currentMode !== 'sv')
+                aiChainApplyDoneRepairs();
+            // 轮末统一清掉 Vditor 异步补出的空标题/空段占位(段渲染当下
+            // 还不存在,必须在收尾时再清一次)
+            if (aiChain.active && currentMode !== 'sv') {
+                aiChainCleanAllWritten();
+                var finGroups = [];
+                var finDone = aiChain.doneSegments || [];
+                for (var fg = 0; fg < finDone.length; ++fg)
+                    finGroups.push((finDone[fg].blocks || []).slice());
+                finGroups.push((aiChain.segBlocks || []).slice());
+                aiScheduleEmptyCleanup(finGroups);
+            }
+            // chunk 路径每次写入都已整段重绘,内容与 buffered 一致:
+            // 收尾只复位账本,不再整段替换(替换是双写/丢内容的来源)
+            try {
+                var root = editorRoot();
+                if (root) {
+                    var tails = root.querySelectorAll('p[data-ai-tail="1"]');
+                    for (var i = 0; i < tails.length; ++i)
+                        if (!(tails[i].textContent || '').trim()) tails[i].remove();
+                }
+            } catch (e) {}
+            aiChainReset();
         },
 
         // 菜单/右键"粘贴":剪贴板由 C++ 读(Qt 侧有完整权限),这里只负责
@@ -5132,13 +7519,23 @@
             if (!t) return;
             suppressUntil = 0;
             if (vd) vd.focus();
+            normalizePasteCaret();   // 根锚点先落回真实块,防插入跳位
             if (insertMathSource(t)) return;
             if (insertCodeSource(t)) return;
             var codeTarget = preferLatex && currentMode === 'ir' ? currentCodeBlock() : null;
             var beforeCode = codeTarget ? blockMarkdown(codeTarget) : null;
             var normalized = currentCodeBlock() ? t : preferredText(t);
-            if (normalized !== t || (mathMode === 'mathjax' && !currentCodeBlock())) {
-                recordMathUndo(); vd.insertMD(normalized); rerender(); recordMathUndo(); onInput(vd.getValue()); return;
+            const pasteText_clean = normalized.replace(/^\n+/, '').replace(/\n+$/, '');
+            if (pasteText_clean !== t || (mathMode !== 'markdown' && !currentCodeBlock())) {
+                recordMathUndo(); insertMarkdownAtCaret(pasteText_clean); rerender(); recordMathUndo(); onInput(vd.getValue()); return;
+            }
+            // 多行文本走 insertMD(真 Markdown 结构):execCommand('insertText')
+            // 把 \n 当软换行塞进同一段落,表格/公式/围栏不会成形,与 Ctrl+V 不一致
+            if (!currentCodeBlock() && /\n/.test(t) && isBlockPaste(t)) {
+                var pasteAnchor = caretBlock();
+                recordMathUndo(); insertMarkdownAtCaret(pasteText_clean); rerender(); recordMathUndo();
+                collapsePasteBlanks(pasteAnchor);
+                onInput(vd.getValue()); return;
             }
             var ok = false;
             try { ok = document.execCommand('insertText', false, t); } catch (e) {}
@@ -5289,7 +7686,11 @@
                     post({ t: 'replaced', count: 0 }); return;
                 }
                 suppressUntil = 0;
-                vd.setValue(v.replaceAll(find, function () { return repl; }), false);
+                var replaced = v.replaceAll(find, function () { return repl; });
+                vd.setValue(replaced, false);
+                // 替换本身可能改变空行结构(repl 含空行):按新 markdown 的
+                // 布局回插,旧 DOM 快照在这里是错答案
+                restoreBlanksFromMarkdown(replaced);
                 recordCodeUndo();
                 onInput(vd.getValue());
             }
@@ -5318,4 +7719,6 @@
     // 行号默认态的 CSS 类要在启动就挂上:宿主指令到达前(或独立打开页面时)
     // 左槽宽度才会按默认"无行号"模式排版,否则首帧是 40px 再跳 16px
     document.body.classList.toggle('ms-no-lineno', !showLineNumbers);
+    // 经典表格(默认开):classic 关闭时才退回 Vditor 原有渲染
+    document.body.classList.toggle('ms-table-classic', initial.tableClassic !== false);
 })();

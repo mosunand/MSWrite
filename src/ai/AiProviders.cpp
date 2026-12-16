@@ -8,6 +8,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QCryptographicHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -36,6 +37,7 @@ AiProvider fromJson(const QJsonObject &o)
     p.maxTokens = o.value(QStringLiteral("maxTokens")).toInt(0);
     p.importedFrom = o.value(QStringLiteral("importedFrom")).toString();
     p.importedId = o.value(QStringLiteral("importedId")).toString();
+    p.importedHash = o.value(QStringLiteral("importedHash")).toString();
     p.sourceConfig = o.value(QStringLiteral("sourceConfig")).toObject();
     // 模型列表:新格式直读;旧格式(单 model 字段)迁移成一个模型条目
     const QJsonArray ms = o.value(QStringLiteral("models")).toArray();
@@ -77,6 +79,7 @@ QJsonObject toJson(const AiProvider &p)
         { QStringLiteral("currentModel"), p.effectiveModel() ? p.effectiveModel()->id : p.currentModel },
         { QStringLiteral("importedFrom"), p.importedFrom },
         { QStringLiteral("importedId"), p.importedId },
+        { QStringLiteral("importedHash"), p.importedHash },
         { QStringLiteral("sourceConfig"), p.sourceConfig },
     };
 }
@@ -112,10 +115,9 @@ QString msAgentProvidersFile()
 
 QString AiProviderStore::defaultFilePath()
 {
-    // 手工拼单层目录(与图片池同款):QStandardPaths 会拼出 Mswrite\Mswrite 双层
-    const QString base = qEnvironmentVariable("APPDATA")
-                         + QStringLiteral("/Mswrite");
-    return base + QStringLiteral("/ai-providers.json");
+    // 可移植数据根:与文档/配置同走 MSWriteData(首启从 %APPDATA% 迁入,
+    // 见 fileservice.h 的 AppData 布局说明)
+    return AppData::rootDir() + QStringLiteral("/ai-providers.json");
 }
 
 AiProviderStore AiProviderStore::load()
@@ -134,18 +136,18 @@ AiProviderStore::AiProviderStore(const QString &path)
     QFile f(path_);
     if (!f.open(QIODevice::ReadOnly)) {
         if (QFileInfo::exists(path_))
-            loadError_ = QStringLiteral("无法读取供应商配置，已保留原文件：%1").arg(path_);
+            loadError_ = QStringLiteral("无法读取模型配置，已保留原文件：%1").arg(path_);
         return;
     }
     QJsonParseError parseError;
     QByteArray data;
     if (!FileService::readBytes(path_, 8 * 1024 * 1024, &data)) {
-        loadError_ = QStringLiteral("供应商配置读取失败或超过 8 MB，已保留原文件：%1").arg(path_); return;
+        loadError_ = QStringLiteral("模型配置读取失败或超过 8 MB，已保留原文件：%1").arg(path_); return;
     }
     const QJsonDocument doc = QJsonDocument::fromJson(data, &parseError);
     if (parseError.error != QJsonParseError::NoError || !doc.isObject()
         || !doc.object().value(QStringLiteral("providers")).isArray()) {
-        loadError_ = QStringLiteral("供应商配置格式错误，已保留原文件：%1").arg(path_);
+        loadError_ = QStringLiteral("模型配置格式错误，已保留原文件：%1").arg(path_);
         return;
     }
     const QJsonObject root = doc.object();
@@ -343,7 +345,7 @@ QString AiProviderStore::add(const AiProvider &pin)
     if (p.name.isEmpty())
         return QStringLiteral("名称不能为空");
     if (find(p.name))
-        return QStringLiteral("供应商已存在:%1").arg(p.name);
+        return QStringLiteral("名称已存在:%1").arg(p.name);
     normalizeModel(p);
     if (p.apiKey.isEmpty())
         return QStringLiteral("API Key 不能为空");
@@ -395,7 +397,7 @@ QString AiProviderStore::upsert(const AiProvider &pin, const QString &originalNa
         return add(p);
 
     if (p.name.compare(existing->name, Qt::CaseInsensitive) != 0 && find(p.name))
-        return QStringLiteral("供应商已存在:%1").arg(p.name);
+        return QStringLiteral("名称已存在:%1").arg(p.name);
     if (p.id.isEmpty())
         p.id = existing->id;
     // Editing a copied provider must retain its source identity for deduplication.
@@ -418,7 +420,7 @@ QString AiProviderStore::remove(const QString &name)
 {
     const AiProvider *p = find(name);
     if (!p)
-        return QStringLiteral("未找到供应商:%1").arg(name);
+        return QStringLiteral("未找到该配置:%1").arg(name);
     const auto before = *this;
     const QString source = p->importedId.isEmpty() ? p->importedFrom : p->importedId;
     if (source.startsWith(QLatin1String("cc-switch:")) && !ignoredCcSwitch_.contains(source))
@@ -442,9 +444,9 @@ QString AiProviderStore::setCurrent(const QString &name)
 {
     const AiProvider *p = find(name);
     if (!p)
-        return QStringLiteral("未找到供应商:%1").arg(name);
+        return QStringLiteral("未找到该配置:%1").arg(name);
     if (!usable(*p))
-        return QStringLiteral("供应商 %1 需要填写 API Key、API 地址和模型").arg(p->name);
+        return QStringLiteral("「%1」需要填写 API Key、API 地址和模型").arg(p->name);
     const auto before = *this;
     current_ = p->name;
     // 保持 lastFollowedCcId_ 不变:importFromCcSwitch(行 609) 会通过比较
@@ -461,7 +463,7 @@ QString AiProviderStore::setCurrentModel(const QString &providerName, const QStr
 {
     AiProvider *p = findMut(providerName);
     if (!p)
-        return QStringLiteral("未找到供应商:%1").arg(providerName);
+        return QStringLiteral("未找到该配置:%1").arg(providerName);
     for (const AiModelCfg &m : p->models) {
         if (m.id == modelId) {
             if (!m.enabled)
@@ -512,7 +514,7 @@ int AiProviderStore::importFromCcSwitch(QString *report, bool automatic)
     const QVector<AiCcProvider> src = AiCcSwitch::listAll(&sourceError);
     if (!sourceError.isEmpty() || src.isEmpty()) {
         if (report)
-            *report = sourceError.isEmpty() ? QStringLiteral("没有读到 cc-switch 供应商(%1)").arg(AiCcSwitch::dbPath()) : sourceError;
+            *report = sourceError.isEmpty() ? QStringLiteral("没有读到 cc-switch 配置(%1)").arg(AiCcSwitch::dbPath()) : sourceError;
         return -1;
     }
 
@@ -562,12 +564,30 @@ int AiProviderStore::importFromCcSwitch(QString *report, bool automatic)
                 existing = named;
         }
         if (existing) {
+            // 本地改动防线(P0):自动导入曾无条件覆盖 apiKey/baseUrl/model/protocol
+            // —— 用户换过的 Key、改过的地址,下次启动就被悄悄改回来源旧值。
+            // 指纹 = 上次导入时的来源值;与指纹不符 = 用户本地改过,
+            // 自动导入跳过(手动导入仍覆盖,那是明确的用户意图)
+            const QString incomingHash = QString::fromUtf8(QCryptographicHash::hash(
+                (c.apiKey + QLatin1Char('|') + normalizedUrl(c.baseUrl) + QLatin1Char('|')
+                 + c.model + QLatin1Char('|') + protocolName(c.protocol)).toUtf8(),
+                QCryptographicHash::Sha1).toHex());
+            const bool locallyModified = automatic && !existing->importedHash.isEmpty()
+                && existing->importedHash != incomingHash
+                && (existing->apiKey != c.apiKey
+                    || existing->baseUrl != normalizedUrl(c.baseUrl)
+                    || existing->protocol != c.protocol);
+            if (locallyModified) {
+                skipped << wanted;
+                continue;
+            }
             AiProvider updated = *existing;
             if (updated.name != wanted && !find(wanted)) updated.name = wanted;
             updated.apiKey = c.apiKey;
             updated.baseUrl = normalizedUrl(c.baseUrl);
             updated.model = c.model;
             updated.protocol = c.protocol;
+            updated.importedHash = incomingHash;
             updated.sourceConfig = c.sourceConfig;
             updated.importedFrom = tag;
             updated.importedId = identity;
@@ -589,6 +609,10 @@ int AiProviderStore::importFromCcSwitch(QString *report, bool automatic)
             p.model = c.model; // 不猜测源配置缺少的模型
             p.importedFrom = tag;
             p.importedId = identity;
+            p.importedHash = QString::fromUtf8(QCryptographicHash::hash(
+                (c.apiKey + QLatin1Char('|') + p.baseUrl + QLatin1Char('|')
+                 + c.model + QLatin1Char('|') + protocolName(c.protocol)).toUtf8(),
+                QCryptographicHash::Sha1).toHex());
             p.sourceConfig = c.sourceConfig;
             items_.push_back(p);
             existing = &items_.last();
@@ -603,11 +627,28 @@ int AiProviderStore::importFromCcSwitch(QString *report, bool automatic)
     }
 
     if (allValid) {
+        // 删除防线(P0):来源里消失 ≠ 用户想删 —— 曾把用户在应用内继续
+        // 配置过(指纹不符)的条目整条删掉。只删"导入后没动过"的条目;
+        // 用户改过的保留,并在报告里点名提示自行处理
+        QStringList keptLocal;
         for (int i = items_.size() - 1; i >= 0; --i) {
             if (items_[i].importedId.startsWith(QLatin1String("cc-switch:")) && !sourceIds.contains(items_[i].importedId)) {
+                const bool touchedHere = !items_[i].importedHash.isEmpty()
+                    && items_[i].importedHash != QString::fromUtf8(QCryptographicHash::hash(
+                        (items_[i].apiKey + QLatin1Char('|') + items_[i].baseUrl + QLatin1Char('|')
+                         + items_[i].effectiveModelId() + QLatin1Char('|')
+                         + protocolName(items_[i].protocol)).toUtf8(),
+                        QCryptographicHash::Sha1).toHex());
+                if (automatic && touchedHere) {
+                    keptLocal << items_[i].name;
+                    continue;   // 保留用户改过的条目,不被来源删除波及
+                }
                 items_.removeAt(i); changed = true;
             }
         }
+        if (report && !keptLocal.isEmpty())
+            *report += QString();   // 落在调用方拼接之后,见下方 skipped 追加
+        skipped << keptLocal;       // 报告口径:视作"跳过删除",与"跳过导入"同列
     }
     // 跟随 cc-switch 的当前供应商 —— 但只在来源真的变化时:来源没变而
     // 用户在应用内(模型切换弹层/设置)改选过,启动导入不得悄悄改回去

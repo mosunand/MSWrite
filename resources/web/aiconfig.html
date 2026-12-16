@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>模型设置</title>
+
+</head>
+<body>
+<div id="app">
+  <aside class="card left">
+    <div class="brandrow">
+      <h1>模型设置</h1>
+      <p class="sub">只作用于 Mswrite 的 AI 助手</p>
+    </div>
+    <div id="provList" class="prov-list" role="listbox"></div>
+    <div class="btnrow">
+      <button id="btnAdd" class="mini">添加</button>
+      <button id="btnImportMs" class="mini">导入 MS-Agent</button>
+      <button id="btnImportCc" class="mini">导入 cc-switch</button>
+    </div>
+    <label class="switchline">
+      <input type="checkbox" id="autoCc">
+      <span>启动时自动导入 cc-switch(含 Key)</span>
+    </label>
+    <select id="ccApp" class="mini-select">
+      <option value="claude">跟随 Claude 当前配置</option>
+      <option value="codex">跟随 Codex 当前配置</option>
+      <option value="gemini">跟随 Gemini 当前配置</option>
+    </select>
+    <label class="switchline">
+      <input type="checkbox" id="streamWrite">
+      <span>AI 流式写入(内容逐字写进文档)</span>
+    </label>
+    <p class="hint path" id="pathHint"></p>
+  </aside>
+
+  <main class="card right">
+    <section class="sec">连 接 信 息</section>
+    <div class="form">
+      <label for="fName">名称</label>
+      <input id="fName" autocomplete="off">
+      <label for="fUrl">API 地址</label>
+      <input id="fUrl" autocomplete="off" placeholder="https://api.anthropic.com">
+      <label for="fProto">API 格式</label>
+      <select id="fProto">
+        <option value="anthropic">Anthropic Messages</option>
+        <option value="openai">OpenAI Chat Completions</option>
+        <option value="openai-responses">OpenAI Responses</option>
+        <option value="gemini">Gemini</option>
+      </select>
+      <label for="fKey">API Key</label>
+      <div class="keyrow">
+        <input id="fKey" type="password" autocomplete="off" placeholder="API Key">
+        <button id="btnEye" class="mini">显示</button>
+      </div>
+    </div>
+
+    <div class="sechead">
+      <div class="sec">模 型 列 表</div>
+      <button id="btnAddModel" class="mini">+ 添加模型</button>
+    </div>
+    <div id="modelRows" class="model-rows"></div>
+
+    <p class="hint from" id="fromLabel"></p>
+    <p class="hint status" id="status"></p>
+
+    <div class="actions">
+      <button id="btnCurrent" class="primary">设为当前</button>
+      <button id="btnSave">保存</button>
+      <button id="btnDel" class="danger">删除</button>
+      <span class="grow"></span>
+      <button id="btnDone">完成</button>
+    </div>
+  </main>
+</div>
+
+<div id="modalMask" class="modal-mask" hidden>
+  <div class="modal" role="dialog" aria-modal="true">
+    <div class="modal-head">
+      <span id="mTitle">编辑模型配置</span>
+      <button id="mClose" class="x" aria-label="关闭">×</button>
+    </div>
+    <div class="modal-body">
+      <label class="switchline">
+        <input type="checkbox" id="mSmart">
+        <span>智能配置</span>
+        <span class="tip">开:按模型目录自动匹配能力(未收录时按 [1M]/[128k] 后缀推断)</span>
+      </label>
+      <div class="mform">
+        <label for="mId">模型 ID</label>
+        <input id="mId" autocomplete="off" placeholder="glm-5.3 / deepseek-flash">
+        <label for="mCtx">上下文窗口</label>
+        <input id="mCtx" type="number" min="0" step="1024" placeholder="未设置">
+        <label for="mOut">最大输出 Token</label>
+        <input id="mOut" type="number" min="0" step="1024" placeholder="默认">
+      </div>
+      <div class="sec small">高级配置</div>
+      <div class="mgroup">
+        <label class="mcheck"><input type="checkbox" id="mInText" checked disabled><span>文本</span></label>
+        <label class="mcheck"><input type="checkbox" id="mInImage"><span>图片</span></label>
+        <label class="mcheck"><input type="checkbox" id="mInVideo"><span>视频</span></label>
+        <label class="mcheck"><input type="checkbox" id="mInPdf"><span>PDF</span></label>
+      </div>
+      <div class="mgroup">
+        <label class="mcheck"><input type="checkbox" id="mCapStructured"><span>结构化输出</span></label>
+        <label class="mcheck"><input type="checkbox" id="mCapSearch"><span>原生联网搜索</span></label>
+        <label class="mcheck"><input type="checkbox" id="mCapSystem"><span>对话中系统消息</span></label>
+      </div>
+      <div class="sec small">推理等级(从低到高)</div>
+      <div class="chips" id="mChips"></div>
+      <div class="chipadd">
+        <input id="mChipInput" placeholder="自定义档位名(如 max / xhigh)" autocomplete="off">
+        <button id="mChipAdd" class="mini">+ 添加</button>
+      </div>
+    </div>
+    <div class="modal-actions">
+      <button id="mReset">重置表单</button>
+      <span class="grow"></span>
+      <button id="mCancel">取消</button>
+      <button id="mSave" class="primary">保存</button>
+    </div>
+  </div>
+</div>
+
+<div id="confirmMask" class="modal-mask" hidden>
+  <div class="modal small-modal">
+    <div class="modal-body">
+      <p id="confirmText" class="confirm-text"></p>
+    </div>
+    <div class="modal-actions">
+      <span class="grow"></span>
+      <button id="confirmCancel">取消</button>
+      <button id="confirmOk" class="danger">删除</button>
+    </div>
+  </div>
+</div>
+
+<div id="noticeMask" class="modal-mask" hidden>
+  <div class="modal small-modal">
+    <div class="modal-body">
+      <p id="noticeText" class="confirm-text"></p>
+    </div>
+    <div class="modal-actions">
+      <span class="grow"></span>
+      <button id="noticeOk" class="primary">确定</button>
+    </div>
+  </div>
+</div>
+
+<script>
+document.write('<link rel="stylesheet" href="aiconfig.css?v=' + Date.now() + '">');
+document.write('<script defer src="aiconfig.js?v=' + Date.now() + '"><\/script>');
+</script>
+</body>
+</html>

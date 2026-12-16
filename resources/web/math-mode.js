@@ -2,7 +2,10 @@
     'use strict';
     // Keep the selected delimiters outside Lute's dollar-math grammar. Tokens
     // last for one conversion only; document text is never stored as a token.
-    let mode = window.msInitialState && window.msInitialState.mathMode === 'mathjax' ? 'mathjax' : 'markdown';
+    // 'dual' keeps Lute's dollar math enabled while \(...\)/\[...\] are also
+    // tokenized, so both delimiter families render in one document.
+    let mode = window.msInitialState && ['mathjax', 'dual'].indexOf(window.msInitialState.mathMode) >= 0
+        ? window.msInitialState.mathMode : 'markdown';
     let serial = 0;
     const ownedSelector = '[data-ms-math-mode="mathjax"].vditor-ir__node,.language-math[data-ms-math-mode="mathjax"],[data-ms-math-literal],.ms-math-literal';
     const skipSelector = 'pre,code,script,style,textarea,.vditor-ir__marker,.vditor-ir__preview,[data-type="code"],[data-type="link-ref-defs-block"]';
@@ -92,7 +95,7 @@
                 const cr = display ? -1 : nextClosing('\r', i + 2);
                 if (close >= 0 && (display || ((lf < 0 || close < lf) && (cr < 0 || close < cr)))) {
                     const source = text.slice(i, close + 2);
-                    out += ctx.put({ type: ctx.mode === 'mathjax' ? 'math' : 'literal', source, body: source.slice(2, -2), display });
+                    out += ctx.put({ type: ctx.mode === 'markdown' ? 'literal' : 'math', source, body: source.slice(2, -2), display });
                     i = close + 2; continue;
                 }
             }
@@ -266,7 +269,9 @@
             const dollarMarker = literalSource.startsWith('$$') ? '$$' : '$';
             const pairedDollar = ctx.mode === 'mathjax' && literalSource.startsWith('$') &&
                 literalSource.length >= dollarMarker.length * 2 && literalSource.endsWith(dollarMarker);
-            const pairedBackslash = ctx.mode !== 'mathjax' &&
+            // In pure markdown mode a complete backslash pair must stay
+            // literal; in dual mode it should be rescanned as math.
+            const pairedBackslash = ctx.mode === 'markdown' &&
                 ((literalSource.startsWith('\\(') && literalSource.endsWith('\\)')) ||
                     (literalSource.startsWith('\\[') && literalSource.endsWith('\\]')));
             if (scan && isLiteral(node) && !pairedDollar && !pairedBackslash &&
@@ -285,7 +290,7 @@
             const valid = standalone || (opening && closing && opening.textContent === open && closing.textContent.startsWith(close));
             const trailing = valid && closing ? closing.textContent.slice(close.length) : '';
             if (valid) source = open + body(node) + close;
-            const item = isLiteral(node) || ctx.mode !== 'mathjax' || !valid ? { type: 'literal', source } :
+            const item = isLiteral(node) || ctx.mode === 'markdown' || !valid ? { type: 'literal', source } :
                 { type: 'math', source, body: body(node), display };
             const code = node.querySelector('code[data-type="math-inline"]') || node;
             const bookmark = node.querySelector('wbr');
@@ -366,7 +371,7 @@
         return lute;
     };
     window.msMathMode = {
-        setMode(value) { mode = value === 'mathjax' ? 'mathjax' : 'markdown'; return mode; },
+        setMode(value) { mode = ['mathjax', 'dual'].indexOf(value) >= 0 ? value : 'markdown'; return mode; },
         getMode() { return mode; },
         rawSource: body,
         markdownSource,

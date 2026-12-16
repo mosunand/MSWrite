@@ -4,6 +4,7 @@
 // bridge.js 渲染管线)的梳理写成:哪些语法有原生渲染、哪些行内 HTML 被
 // 显示层支持(<font>/<u>)、图片如何落盘。这是 AI 写得"内行"的关键。
 
+#include "fileservice.h"
 #include "ai/MswriteSkill.h"
 #include <QCoreApplication>
 #include <QDir>
@@ -34,6 +35,17 @@ QString mathModeSection(const QString &mode)
             "Do not emit MathJax JavaScript, HTML script tags, \\require, \\href or \\style. "
             "Code spans and fenced code blocks show source, so do not wrap rendered formulas in them.\n");
     }
+    if (mode == QLatin1String("dual")) {
+        return QStringLiteral(
+            "\n# Active math mode: MathJax with dual delimiters\n"
+            "Both \\(...\\) / \\[...\\] and $...$ / $$...$$ render (one MathJax engine). "
+            "Prefer \\(...\\) for inline and \\[...\\] for display formulas when writing new content. "
+            "For example: \\(E=mc^2\\) or \\[\\frac{a}{b}\\]. "
+            "Use \\boldsymbol{...} for bold math. "
+            "Keep LaTeX environments inside one pair of delimiters; never mix or nest delimiter families. "
+            "Do not emit MathJax JavaScript, HTML script tags, \\require, \\href or \\style. "
+            "Code spans and fenced code blocks show source, so do not wrap rendered formulas in them.\n");
+    }
     return QStringLiteral(
         "\n# Active math mode: traditional Markdown / LaTeX\n"
         "Use only $...$ for inline formulas and $$...$$ on their own lines for display formulas. "
@@ -50,7 +62,7 @@ namespace MswriteSkill {
 
 QString directory()
 {
-    const QString configured=QSettings().value(QStringLiteral("aiSkillsDir")).toString();
+    const QString configured=AppSettings().value(QStringLiteral("aiSkillsDir")).toString();
     if(!configured.isEmpty()) return configured;
     const QString installed=QCoreApplication::applicationDirPath()+QStringLiteral("/skills");
     if(QDir(installed).exists()) return installed;

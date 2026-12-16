@@ -24,6 +24,7 @@ protected:
     void paintEvent(QPaintEvent *event) override;
     void resizeEvent(QResizeEvent *event) override;
     void keyPressEvent(QKeyEvent *event) override;   // 屏蔽 Esc/回车默认关闭
+    void closeEvent(QCloseEvent *event) override;    // Alt+F4 也算完成,不走 reject()
 
 private:
     void buildUi();

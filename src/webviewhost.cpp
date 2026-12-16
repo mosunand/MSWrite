@@ -56,6 +56,10 @@ __CRT_UUID_DECL(ICoreWebView2Environment6, 0x7cecdbf4, 0xd694, 0x4e2f, 0xa0, 0x8
 __CRT_UUID_DECL(ICoreWebView2PrintToPdfCompletedHandler, 0xccf1ef04, 0xfd8e, 0x4d5f, 0xb2, 0xde, 0x09, 0x83, 0xe4, 0x1b, 0x8c, 0x36)
 __CRT_UUID_DECL(ICoreWebView2ProcessFailedEventHandler, 0x79e0aea4, 0x990b, 0x42d9, 0xaa, 0x1d, 0x0f, 0xcc, 0x2e, 0x5b, 0xc7, 0xf1)
 __CRT_UUID_DECL(ICoreWebView2ProcessFailedEventArgs, 0x8155a9a4, 0x1474, 0x4a86, 0x8c, 0xae, 0x15, 0x1b, 0x0f, 0xa6, 0xb8, 0xca)
+// 打印对话框(ShowPrintUI):系统打印预览,IID 逐字取自本仓库 WebView2.h
+__CRT_UUID_DECL(ICoreWebView2_16, 0x0EB34DC9, 0x9F91, 0x41E1, 0x86, 0x39, 0x95, 0xCD, 0x59, 0x43, 0x90, 0x6B)
+// 长图导出(CapturePreview)完成回调
+__CRT_UUID_DECL(ICoreWebView2CapturePreviewCompletedHandler, 0x697e05e9, 0x3d8f, 0x45fa, 0x96, 0xf4, 0x8f, 0xfe, 0x1e, 0xde, 0xda, 0xf5)
 
 namespace {
 
@@ -496,8 +500,7 @@ private:
 };
 
 // PDF 打印完成(带错误码,便于排障)
-class PrintToPdfHandler final : public ICoreWebView2PrintToPdfCompletedHandler {
-public:
+class PrintToPdfHandler final : public ICoreWebView2PrintToPdfCompletedHandler {public:
     std::function<void(bool, HRESULT)> onDone;
 
     ULONG STDMETHODCALLTYPE AddRef() override { return ++m_ref; }
@@ -525,6 +528,28 @@ private:
     std::atomic<ULONG> m_ref{1};
 };
 
+// 长图导出完成(错误码即结果)
+class CapturePreviewHandler final : public ICoreWebView2CapturePreviewCompletedHandler {
+public:
+    std::function<void(HRESULT)> onDone;
+
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++m_ref; }
+    ULONG STDMETHODCALLTYPE Release() override { const auto n = --m_ref; if (!n) delete this; return n; }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void **out) override {
+        if (!out) return E_POINTER;
+        if (IsEqualIID(id, IID_IUnknown) || IsEqualIID(id, IID_ICoreWebView2CapturePreviewCompletedHandler)) {
+            *out = static_cast<ICoreWebView2CapturePreviewCompletedHandler *>(this);
+            AddRef(); return S_OK;
+        }
+        *out = nullptr; return E_NOINTERFACE;
+    }
+    HRESULT STDMETHODCALLTYPE Invoke(HRESULT errorCode) override {
+        if (onDone) onDone(errorCode);
+        return S_OK;
+    }
+private:
+    std::atomic<ULONG> m_ref{1};
+};
 
 } // namespace
 
@@ -579,6 +604,10 @@ struct WebViewHost::Impl {
     static QString s_envError;          // 环境/运行时加载失败原因(供 UI 提示)
     static bool s_creating;             // 创建在途:失败后允许重试,成功前禁止重入
     static HMODULE s_loaderLib;         // Loader 句柄缓存:重试不重复加载(类外初始化)
+
+    // ---- 开发者工具门禁(默认关;定义见 Impl 类外) ----
+    static bool s_devToolsEnabled;      // MSWRITE_DEV 构建默认开
+    static QList<Impl *> s_liveImpls;   // 已创建控制器的宿主:setDevToolsEnabled 即时下发
 
     static void ensureEnvironment(const QString &userDataFolder)
     {
@@ -756,7 +785,9 @@ struct WebViewHost::Impl {
 
     void onController(ICoreWebView2Controller *controller)
     {
+        s_liveImpls.append(this);
         q->m_ctrlWatchdog.stop();
+        controllerAttempts = 0;   // 成功即清零:重试预算按"单次失败串"计,不随宿主终身累计
         ctrl = controller; // Invoke 中已 AddRef
         bindWindow();
         const HRESULT coreResult = ctrl->get_CoreWebView2(&web);
@@ -878,11 +909,12 @@ struct WebViewHost::Impl {
         hAcc = a;
         ctrl->add_AcceleratorKeyPressed(hAcc, &tokAcc);
 
-        // 基础设置:禁默认右键菜单;开发态保留 DevTools 便于排查
+        // 基础设置:禁默认右键菜单;DevTools 默认禁用(隐藏功能,
+        // 由 WebViewHost::setDevToolsEnabled 在密码解锁后打开)
         ICoreWebView2Settings *settings = nullptr;
         if (SUCCEEDED(web->get_Settings(&settings)) && settings) {
             settings->put_AreDefaultContextMenusEnabled(FALSE);
-            settings->put_AreDevToolsEnabled(TRUE); // Shift+F12 开发者工具
+            settings->put_AreDevToolsEnabled(s_devToolsEnabled ? TRUE : FALSE);
             // 关键:禁用 Chromium 浏览器级快捷键(Ctrl+T/D/H/L/J/=/- 等),
             // 否则被浏览器层吃掉,页面 keydown 永远收不到(编辑器快捷键大面积失效的根因)
             ICoreWebView2Settings3 *s3 = nullptr;
@@ -963,6 +995,7 @@ struct WebViewHost::Impl {
 
     void shutdown()
     {
+        s_liveImpls.removeOne(this);
         q->cancelPdfRequest(E_ABORT);
         ++controllerGeneration; // Discard callbacks retained by an older runtime controller.
         // 关键:环境创建是异步的,若本实例在回调前销毁,s_waiters 里
@@ -1036,6 +1069,80 @@ struct WebViewHost::Impl {
         h->Release(); // 运行时在调用期间自持引用,与 runScriptNow 一致
     }
 
+    // 调起系统打印对话框(Chromium 打印预览,含打印机/页边距/另存 PDF)。
+    // ShowPrintUI 没有完成回调:对话框调起即视为成功,短延时释放打印护栏;
+    // 与 PrintToPdf 共用同一套请求护栏(begin/finish,防并发打印)
+    void doShowPrintUI(std::function<void(bool, HRESULT)> done)
+    {
+        if (!web || !env) {
+            if (done) done(false, E_FAIL);
+            return;
+        }
+        ICoreWebView2_16 *web16 = nullptr;
+        if (FAILED(web->QueryInterface(__uuidof(ICoreWebView2_16),
+                                       reinterpret_cast<void **>(&web16))) || !web16) {
+            qWarning() << "Mswrite: WebView2 运行时过旧,不支持打印对话框";
+            if (done) done(false, E_NOINTERFACE);
+            return;
+        }
+        const quint64 request = q->beginPdfRequest(std::move(done));
+        if (!request)
+            return;                      // 已有打印在途:beginPdfRequest 已回调 ERROR_BUSY
+        const HRESULT hr = web16->ShowPrintUI(COREWEBVIEW2_PRINT_DIALOG_KIND_BROWSER);
+        web16->Release();
+        if (SUCCEEDED(hr)) {
+            const quint64 req = request;
+            QTimer::singleShot(1500, q, [this, req] { q->finishPdfRequest(req, true, S_OK); });
+        } else {
+            qWarning() << "Mswrite: ShowPrintUI 失败" << Qt::hex << hr;
+            q->finishPdfRequest(request, false, hr);
+        }
+    }
+
+    // 整页截长图:CapturePreview 写 PNG 文件流。与打印共用请求护栏
+    // (同一时刻只允许一个导出/打印/截图在途)
+    void doCapturePreview(const QString &path, std::function<void(bool, HRESULT)> done)
+    {
+        if (!web) {
+            if (done) done(false, E_FAIL);
+            return;
+        }
+        ICoreWebView2_2 *web2 = nullptr;
+        if (FAILED(web->QueryInterface(__uuidof(ICoreWebView2_2),
+                                       reinterpret_cast<void **>(&web2))) || !web2) {
+            qWarning() << "Mswrite: 运行时过旧,不支持图片导出";
+            if (done) done(false, E_NOINTERFACE);
+            return;
+        }
+        const auto native = QDir::toNativeSeparators(path).toStdWString();
+        IStream *stream = nullptr;
+        if (FAILED(SHCreateStreamOnFileEx(native.c_str(), STGM_CREATE | STGM_WRITE,
+                                          FILE_ATTRIBUTE_NORMAL, TRUE, nullptr, &stream)) || !stream) {
+            web2->Release();
+            if (done) done(false, E_FAIL);
+            return;
+        }
+        const quint64 request = q->beginPdfRequest(std::move(done));
+        if (!request) {
+            stream->Release();
+            web2->Release();
+            return;                      // 已有打印/导出在途:begin 已回调 ERROR_BUSY
+        }
+        auto *h = new CapturePreviewHandler;
+        // QPointer 守护:宿主在异步回调前销毁时不得触碰悬垂指针
+        h->onDone = [guard = QPointer<WebViewHost>(q), request](HRESULT hr) {
+            if (guard)
+                guard->finishPdfRequest(request, hr == S_OK, hr);
+        };
+        const HRESULT hr = web2->CapturePreview(COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG,
+                                                stream, h);
+        h->Release();
+        stream->Release();
+        web2->Release();
+        if (FAILED(hr))
+            q->finishPdfRequest(request, false, hr);
+    }
+
 private:
     ICoreWebView2Environment  *env = nullptr;
     ControllerCreatedHandler *hCtrl = nullptr;
@@ -1047,10 +1154,38 @@ QList<WebViewHost::Impl *> WebViewHost::Impl::s_waiters;
 QString WebViewHost::Impl::s_envError;
 bool WebViewHost::Impl::s_creating = false;
 HMODULE WebViewHost::Impl::s_loaderLib = nullptr;
+bool WebViewHost::Impl::s_devToolsEnabled = qEnvironmentVariableIsSet("MSWRITE_DEV");
+QList<WebViewHost::Impl *> WebViewHost::Impl::s_liveImpls;
 
 QString WebViewHost::environmentError()
 {
     return Impl::s_envError;
+}
+
+// ---------------------------------------------------------------------------
+// 开发者工具全局门禁:默认关闭。解锁前 put_AreDevToolsEnabled(FALSE)、
+// openDevTools() 直接拒绝;解锁后对所有在跑的宿主即时生效,新建宿主继承。
+// MSWRITE_DEV 环境变量 = 开发构建,保持默认开启(与旧行为一致)。
+// ---------------------------------------------------------------------------
+void WebViewHost::setDevToolsEnabled(bool on)
+{
+    Impl::s_devToolsEnabled = on;
+    // 对已创建控制器的宿主即时生效;尚无 web 的宿主在 onController 时读取该标志
+    for (WebViewHost::Impl *impl : std::as_const(Impl::s_liveImpls)) {
+        if (!impl->web)
+            continue;
+        ICoreWebView2Settings *settings = nullptr;
+        if (SUCCEEDED(impl->web->get_Settings(&settings)) && settings) {
+            settings->put_AreDevToolsEnabled(on ? TRUE : FALSE);
+            settings->Release();
+        }
+    }
+    qWarning() << "Mswrite: 开发者工具全局开关 =" << on;
+}
+
+bool WebViewHost::devToolsEnabled()
+{
+    return Impl::s_devToolsEnabled;
 }
 
 // ---------------------------------------------------------------------------
@@ -1225,10 +1360,12 @@ void WebViewHost::setRecoverySnapshot(const QString &content, int revision)
 
 void WebViewHost::setRecoveryMathMode(const QString &mode, bool preferLatex)
 {
-    const bool mathjax = mode == QLatin1String("mathjax");
-    d->recoveryPreferences.insert(QStringLiteral("mathMode"),
-        mathjax ? QStringLiteral("mathjax") : QStringLiteral("markdown"));
-    d->recoveryPreferences.insert(QStringLiteral("preferLatex"), preferLatex && !mathjax);
+    // 恢复快照会 Object.assign 覆盖初始注入,dual 必须原样透传
+    const QString normalized = mode == QLatin1String("mathjax") ? QStringLiteral("mathjax")
+        : mode == QLatin1String("dual") ? QStringLiteral("dual")
+        : QStringLiteral("markdown");
+    d->recoveryPreferences.insert(QStringLiteral("mathMode"), normalized);
+    d->recoveryPreferences.insert(QStringLiteral("preferLatex"), preferLatex && normalized == QLatin1String("markdown"));
 }
 
 void WebViewHost::setRecoveryLineHeight(double lineHeight)
@@ -1269,6 +1406,11 @@ void WebViewHost::evalWithResult(const QString &js,
 
 void WebViewHost::openDevTools()
 {
+    // 全局门禁:未解锁(或已被宿主关回)时静默拒绝,任何路径都打不开
+    if (!Impl::s_devToolsEnabled) {
+        qWarning() << "Mswrite: 拦截了一次未解锁的 DevTools 请求";
+        return;
+    }
     if (d->web)
         d->web->OpenDevToolsWindow();
 }
@@ -1277,10 +1419,23 @@ void WebViewHost::recreateBrowser()
 {
     if (m_closing)
         return;
-    // 防御:进程失败/回调超时/HWND 变更可能同帧触发多次重建,600ms 内合并
+    // 防御:进程失败/回调超时/HWND 变更可能同帧触发多次重建,600ms 内合并。
+    // 合并不等于丢弃:去抖窗口内的请求置位 pending,窗口过后补一次重建 ——
+    // 否则"导航已被 NavigationGuard 取消、重建又被去抖吞掉"时用户操作
+    // (F5/自链接)完全丢失且无反馈
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
-    if (now - m_lastRecreateAt < 600)
+    if (now - m_lastRecreateAt < 600) {
+        if (!m_recreatePending) {
+            m_recreatePending = true;
+            const int delay = int(600 - (now - m_lastRecreateAt)) + 20;
+            QTimer::singleShot(delay, this, [this] {
+                m_recreatePending = false;
+                if (!m_closing)
+                    recreateBrowser();
+            });
+        }
         return;
+    }
     m_lastRecreateAt = now;
     qWarning() << "Mswrite: WebView 整链重建(终极自愈)";
     // shutdown 释放全部 COM 引用并摘除 handler;原参数已在 d 中,
@@ -1379,6 +1534,18 @@ void WebViewHost::printToPdf(const QString &outputPath, std::function<void(bool,
     d->doPrintToPdf(outputPath, [guard = QPointer<WebViewHost>(this), request](bool ok, HRESULT error) {
         if (guard) guard->finishPdfRequest(request, ok, error);
     });
+}
+
+// 调起系统打印对话框(打印当前页面;调用方负责先等渲染完成)
+void WebViewHost::showPrintUI(std::function<void(bool, HRESULT)> done)
+{
+    d->doShowPrintUI(std::move(done));
+}
+
+// 整页截长图为 PNG(调用方负责先等渲染完成并把宿主拉到内容大小)
+void WebViewHost::capturePreviewToFile(const QString &path, std::function<void(bool, HRESULT)> done)
+{
+    d->doCapturePreview(path, std::move(done));
 }
 
 void WebViewHost::waitRendered(std::function<void()> done)

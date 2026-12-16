@@ -8,9 +8,11 @@
 #include "searchdock.h"
 #include "quickopendialog.h"
 #include "pdfview.h"
+#include "pdfprintws2/PdfPrintWorkspaceWindow.h"
 #include "uidialogs.h"
 #include "welcomeoverlay.h"
 #include "ai/AiChatDock.h"
+#include "statswindow.h"
 #include "ai/AiConfigDialog.h"
 #include "ai/AiDoctor.h"
 #include <cmath>
@@ -24,6 +26,7 @@
 #include <QDesktopServices>
 #include <QDir>
 #include <QDirIterator>
+#include <QDate>
 #include <QDateTime>
 #include <QDialog>
 #include <QDialogButtonBox>
@@ -64,7 +67,10 @@
 #include <QStatusBar>
 #include <QStyleHints>
 #include <QTabBar>
+#include <QScopedValueRollback>
+#include "documenttabbar.h"
 #include <QToolButton>
+#include <QListWidget>
 #include <QTextStream>
 #include <QStringTokenizer>
 #include <QTime>
@@ -76,31 +82,67 @@
 
 namespace {
 constexpr const char *kVirtualHost = "app.local";
-constexpr int kExportHtml = 0, kExportPdf = 1, kExportWord = 2;
+
+// WebView2 用户数据目录:默认 cache/webview-data。Ctrl+Shift+N 拉起的新进程
+// 携带 --udf-suffix(main.cpp 转成环境变量),落到独立目录 —— WebView2 的
+// 两个浏览器进程不能共用一个用户数据目录,共用会让新窗口所有标签永远
+// 卡在"正在打开文档/内核未能启动"
+static QString webviewDataDir()
+{
+    const QByteArray suffix = qgetenv("MSWRITE_UDF_SUFFIX");
+    if (!suffix.isEmpty())
+        return AppData::cacheDir() + QStringLiteral("/webview-data-")
+             + QString::fromUtf8(suffix);
+    return AppData::cacheDir() + QStringLiteral("/webview-data");
+}
+constexpr int kExportHtml = 0, kExportPdf = 1, kExportWord = 2, kExportPrint = 3,
+              kExportText = 4, kExportHtmlBare = 5, kExportImage = 6;
 // 退出前等待落盘的上限(超时只提示,不再静默退出)
 constexpr int kSaveWaitMs = 20000;
 
 QString normalizedMathMode(const QString &mode)
 {
     return mode == QLatin1String("mathjax") ? QStringLiteral("mathjax")
-                                          : QStringLiteral("markdown");
+        : mode == QLatin1String("dual") ? QStringLiteral("dual")
+        : QStringLiteral("markdown");
 }
 
 double preferredLineHeight()
 {
-    const double value = QSettings().value(QStringLiteral("lineHeight"), 1.0).toDouble();
-    return std::isfinite(value) ? qBound(1.0, value, 2.2) : 1.0;
+    const double value = AppSettings().value(QStringLiteral("lineHeight"), 1.5).toDouble();
+    // 下限 1.4:行距 1.0 时 CJK 字形溢出行框,被下个块的不透明背景盖掉半行
+    return std::isfinite(value) ? qBound(1.4, value, 2.2) : 1.5;
 }
 
 QString pageUrl()
 {
     // ?v= 与 bridge.js 版本同步递增:editor.html 本体也绕过缓存
     QString url = QStringLiteral("https://") + QLatin1String(kVirtualHost)
-                + QStringLiteral("/editor.html?v=173");
+                + QStringLiteral("/editor.html?v=192");
     // 开发态才把排障开关传给页面(按键记录器等),生产环境不启用
     if (qEnvironmentVariableIsSet("MSWRITE_DEV"))
         url += QStringLiteral("&dev=1");
     return url;
+}
+
+// Win10/11 深色标题栏:DWMWA_USE_IMMERSIVE_DARK_MODE(20)让系统绘制深色
+// 标题栏;Win11 再补标题栏底色/文字色(35/36)。旧系统上这些属性静默失败,
+// 无副作用。与 AI 设置对话框同款做法 —— 之前只有对话框做了,主窗口没做,
+// 夜间模式下标题栏还白着,非常突兀。
+void applyDarkCaption(HWND hwnd, bool dark, const QColor &bg, const QColor &ink)
+{
+    using SetAttribute = HRESULT (WINAPI *)(HWND, DWORD, LPCVOID, DWORD);
+    static HMODULE dwm = LoadLibraryW(L"dwmapi.dll");
+    static auto setAttribute = dwm ? reinterpret_cast<SetAttribute>(
+        GetProcAddress(dwm, "DwmSetWindowAttribute")) : nullptr;
+    if (!setAttribute)
+        return;
+    const BOOL useDark = dark;
+    setAttribute(hwnd, 20, &useDark, sizeof(useDark));
+    const COLORREF caption = RGB(bg.red(), bg.green(), bg.blue());
+    const COLORREF text = RGB(ink.red(), ink.green(), ink.blue());
+    setAttribute(hwnd, 35, &caption, sizeof(caption));
+    setAttribute(hwnd, 36, &text, sizeof(text));
 }
 
 // 页面资源目录:优先 exe 旁的 resources(发布形态),回退源码树(开发形态)
@@ -200,27 +242,24 @@ MainWindow::MainWindow(QWidget *parent, const QString &initialPath)
     m_theme = !savedTheme.isEmpty() ? savedTheme
         : (QGuiApplication::styleHints()->colorScheme() == Qt::ColorScheme::Dark
             ? QStringLiteral("dark") : QStringLiteral("light"));
-    m_fontSize = qBound(12, QSettings().value(QStringLiteral("fontSize"), 16).toInt(), 28);
-    m_lineNumbers = QSettings().value(QStringLiteral("codeLineNumbers"), false).toBool();
-    m_autoSave = QSettings().value(QStringLiteral("autoSave"), true).toBool();
+    m_fontSize = qBound(12, AppSettings().value(QStringLiteral("fontSize"), 16).toInt(), 28);
+    m_lineNumbers = AppSettings().value(QStringLiteral("codeLineNumbers"), false).toBool();
+    m_tableClassic = AppSettings().value(QStringLiteral("tableClassic"), true).toBool();
+    m_autoSave = AppSettings().value(QStringLiteral("autoSave"), true).toBool();
     // 恢复座右铭必须先于状态栏创建；欢迎页只在首次启动时读取设置。
-    m_motto = QSettings().value(QStringLiteral("motto")).toString().trimmed();
-    m_mathMode = normalizedMathMode(QSettings().value(QStringLiteral("mathMode")).toString());
+    m_motto = AppSettings().value(QStringLiteral("motto")).toString().trimmed();
+    m_mathMode = normalizedMathMode(AppSettings().value(QStringLiteral("mathMode")).toString());
     m_aiStore = AiProviderStore::load(); // AI 助手的供应商(面板懒创建)
 
     // ---------- 标签栏 + 编辑区栈 ----------
-    m_tabbar = new QTabBar(this);
-    m_tabbar->setTabsClosable(true);
-    m_tabbar->setMovable(true);
-    m_tabbar->setExpanding(false);
-    m_tabbar->setDrawBase(false);
-    m_tabbar->setUsesScrollButtons(true);
-    m_tabbar->setElideMode(Qt::ElideMiddle);
-    connect(m_tabbar, &QTabBar::currentChanged, this, &MainWindow::switchTab);
-    connect(m_tabbar, &QTabBar::tabCloseRequested, this, &MainWindow::closeTab);
+    m_tabbar = new DocumentTabBar(this);
+    connect(m_tabbar, &DocumentTabBar::currentChanged, this, &MainWindow::switchTab);
+    connect(m_tabbar, &DocumentTabBar::tabCloseRequested, this, &MainWindow::closeTab);
+    // 双击标签栏空白处 = 新建标签(Chrome/Typora 习惯)
+    connect(m_tabbar, &DocumentTabBar::createRequested, this, &MainWindow::newTab);
     // 可拖动标签必须同步 m_tabs / 编辑区栈,否则拖完后索引对不上:
     // 关 A 实际关掉 B、保存写到另一份文档。tabMoved 先于 currentChanged。
-    connect(m_tabbar, &QTabBar::tabMoved, this, [this](int from, int to) {
+    connect(m_tabbar, &DocumentTabBar::tabMoved, this, [this](int from, int to) {
         if (from < 0 || to < 0 || from == to)
             return;
         if (from >= m_tabs.size() || to >= m_tabs.size())
@@ -239,13 +278,73 @@ MainWindow::MainWindow(QWidget *parent, const QString &initialPath)
     auto *centralLay = new QVBoxLayout(central);
     centralLay->setContentsMargins(0, 0, 0, 0);
     centralLay->setSpacing(0);
-    centralLay->addWidget(m_tabbar);
+    auto *tabRow = new QWidget(central);
+    auto *tabRowLayout = new QHBoxLayout(tabRow);
+    tabRow->setObjectName(QStringLiteral("documentHeader"));
+    tabRowLayout->setContentsMargins(0, 4, 10, 4);
+    tabRowLayout->setSpacing(8);
+    tabRowLayout->addWidget(m_tabbar, 1);
+    m_pdfHeaderControls = new QStackedWidget(tabRow);
+    m_pdfHeaderControls->setObjectName(QStringLiteral("pdfHeaderControls"));
+    m_pdfHeaderControls->setSizePolicy(QSizePolicy::Fixed,QSizePolicy::Fixed);
+    m_pdfHeaderControls->hide();
+    tabRowLayout->addWidget(m_pdfHeaderControls,0,Qt::AlignTop);
+    m_pdfPrintButton = new QToolButton(tabRow);
+    m_pdfPrintButton->setObjectName(QStringLiteral("pdfPrintEntry"));
+    m_pdfPrintButton->setMinimumWidth(110);
+    m_pdfPrintButton->setCursor(Qt::PointingHandCursor);
+    m_pdfPrintButton->setFixedHeight(38);
+    tabRowLayout->addWidget(m_pdfPrintButton,0,Qt::AlignTop);
+    centralLay->addWidget(tabRow);
     centralLay->addWidget(m_stack, 1);
-    setCentralWidget(central);
+    m_contentPages = new QStackedWidget(this);
+    m_contentPages->addWidget(central);
+    setCentralWidget(m_contentPages);
 
-    // ---------- 侧栏 ----------
+    // ---------- 侧栏:Typora 式顶部标签页(文件/大纲),默认大纲 ----------
+    // 单个 dock 承载;大纲 dock 的内容 widget 复用进标签页(不再单独成 dock)。
+    // 两个 dock 均禁浮动:浮动态会被系统画成深色框 + 红色关闭叉(突兀)
     m_outline = new OutlineDock(this);
-    addDockWidget(Qt::LeftDockWidgetArea, m_outline);
+    m_sideDock = new QDockWidget(tr("侧栏"), this);
+    m_sideDock->setObjectName(QStringLiteral("sideDock"));
+    m_sideDock->setAllowedAreas(Qt::LeftDockWidgetArea | Qt::RightDockWidgetArea);
+    m_sideDock->setFeatures(m_sideDock->features() & ~QDockWidget::DockWidgetFloatable);
+    auto *sideWrap = new QWidget(m_sideDock);
+    auto *sideLay = new QVBoxLayout(sideWrap);
+    sideLay->setContentsMargins(0, 0, 0, 0);
+    sideLay->setSpacing(0);
+    m_sideTabs = new QTabBar(sideWrap);
+    m_sideTabs->setObjectName(QStringLiteral("sideTabBar"));
+    m_sideTabs->setShape(QTabBar::RoundedNorth);
+    m_sideTabs->setExpanding(false);
+    m_sideTabs->setDrawBase(false);   // 关掉 pane 底线:标签不满宽时右侧会露出一段突兀的灰线
+    m_sideTabs->addTab(tr("文件"));
+    m_sideTabs->addTab(tr("大纲"));
+    sideLay->addWidget(m_sideTabs);
+    m_sideStack = new QStackedWidget(sideWrap);
+    // 页 0:最近文件列表(md/pdf)
+    m_recentList = new QListWidget(m_sideStack);
+    m_recentList->setObjectName(QStringLiteral("recentFileList"));
+    m_recentList->setFrameShape(QFrame::NoFrame);
+    m_recentList->setSelectionMode(QAbstractItemView::SingleSelection);
+    m_sideStack->addWidget(m_recentList);
+    connect(m_recentList, &QListWidget::itemClicked, this, [this](QListWidgetItem *it) {
+        const QString path = it->data(Qt::UserRole).toString();
+        if (!path.isEmpty()) {
+            openPath(path);
+            refreshRecentFiles();   // 打开后顺序变化,刷新列表
+        }
+    });
+    // 页 1:大纲内容(复用 OutlineDock 的列表,API 不变)
+    m_sideStack->addWidget(m_outline->widget());
+    m_sideStack->setCurrentIndex(1);   // 默认大纲
+    sideLay->addWidget(m_sideStack, 1);
+    m_sideDock->setWidget(sideWrap);
+    addDockWidget(Qt::LeftDockWidgetArea, m_sideDock);
+    m_sideDock->hide();   // 默认隐藏:左下角圆圈按钮切换
+    connect(m_sideTabs, &QTabBar::currentChanged, this, [this](int idx) {
+        if (m_sideStack) m_sideStack->setCurrentIndex(idx);
+    });
     m_search = new SearchDock(this);
     addDockWidget(Qt::BottomDockWidgetArea, m_search);
     m_search->hide();
@@ -253,6 +352,12 @@ MainWindow::MainWindow(QWidget *parent, const QString &initialPath)
     connect(&m_searchWatcher, &QFutureWatcher<QVector<QPair<QString, QString>>>::finished,
             this, [this] {
                 if (!m_searchCancelled || m_searchCancelled->load()) return;
+                // isFinished 校验:QFutureWatcher 的 finished 可能投递的是上一代
+                // 任务的迟到信号(快速连续搜索时)。迟到的代次里 future 已被
+                // setFuture 替换、isFinished()==false,据此丢弃;否则
+                // QFuture::result() 会在 GUI 线程阻塞到当前扫描完成(卡顿数秒),
+                // 且把旧代结果当成新的展示
+                if (!m_searchWatcher.isFinished()) return;
                 m_search->showWorkspaceResults(m_searchWatcher.result());
             });
 
@@ -262,10 +367,22 @@ MainWindow::MainWindow(QWidget *parent, const QString &initialPath)
     connect(m_search, &SearchDock::docResultActivated, this, &MainWindow::onSearchDocResult);
 
     buildMenus();
+    // 隐藏入口的 Qt 侧兜底:焦点不在编辑区(菜单/状态栏/原生控件)时,
+    // WebView2 的加速键过滤器收不到 Ctrl+~,用窗口级 QAction 接住。
+    // 编辑区聚焦时走 handleAccelerator(0xC0) —— 两路互斥,不会双触发。
+    auto *devGate = new QAction(this);
+    devGate->setShortcut(QKeySequence(QStringLiteral("Ctrl+`")));
+    devGate->setShortcutContext(Qt::WindowShortcut);
+    devGate->setPriority(QAction::LowPriority);
+    connect(devGate, &QAction::triggered, this, [this] { promptDevMode(); });
+    addAction(devGate);
+    m_pdfPrintButton->setDefaultAction(m_pdfPrintAction);
+    m_pdfPrintButton->setText(tr("打印 PDF"));
+    m_pdfPrintButton->setToolTip(tr("打印当前 PDF (Ctrl+P)"));
     buildStatusBar();
 
     // ---------- 窗口几何恢复 ----------
-    QSettings geo;
+    QSettings geo = AppSettings();
     restoreGeometry(geo.value(QStringLiteral("geometry")).toByteArray());
     restoreState(geo.value(QStringLiteral("windowState")).toByteArray());
 
@@ -342,14 +459,39 @@ MainWindow::MainWindow(QWidget *parent, const QString &initialPath)
     });
 
     // 首次使用:欢迎页(Logo/版本/座右铭/礼花)。welcomeDone 落盘后不再出现
-    if (!QSettings().value(QStringLiteral("welcomeDone"), false).toBool())
+    if (!AppSettings().value(QStringLiteral("welcomeDone"), false).toBool())
         QTimer::singleShot(260, this, [this] { showWelcome(); });
+
+    // 排障/自动化:设置该环境变量启动时直接打开「AI 供应商」对话框,
+    // 供 UI 截图与自动化测试使用(与 MSWRITE_DEV 同类的开发开关)
+    if (qEnvironmentVariableIsSet("MSWRITE_OPEN_AI_CONFIG"))
+        QTimer::singleShot(800, this, [this] { openAiConfig(); });
+    // 排障/自动化:启动时直接打开 AI 助手窗口(复现对话页问题用);
+    // MSWRITE_AI_AUTOSEND 非空时延时自动发一条消息,配合 MSWRITE_AI_DEBUG
+    // 可无人工复现"长回复显示截断"类问题
+    if (qEnvironmentVariableIsSet("MSWRITE_OPEN_AI_CHAT"))
+        QTimer::singleShot(600, this, [this] { ensureAiDock(); toggleAiDock(); });
+    if (const QByteArray autoText = qgetenv("MSWRITE_AI_AUTOSEND"); !autoText.isEmpty())
+        QTimer::singleShot(5000, this, [this, text = QString::fromUtf8(autoText)] {
+            if (m_aiDock) m_aiDock->debugSubmit(text);
+        });
+    // 排障/自动化:启动时直接打开「使用统计」窗口(截图/验收用)
+    if (qEnvironmentVariableIsSet("MSWRITE_OPEN_STATS"))
+        QTimer::singleShot(1200, this, [this] { showUsageStats(); });
+    // 预热统计窗:启动 1.5 秒后后台加载页面(不亮窗)。WebView2 控制器
+    // 冷启动 1-2 秒 —— 不预热的话,首次点开菜单要黑屏等待;预热后点开
+    // 即瞬时呈现。代价是一个常驻 WebView2 进程(~几十 MB)
+    QTimer::singleShot(1500, this, [this] { ensureStatsWindow(); });
 }
 
 MainWindow::~MainWindow()
 {
     if (m_searchCancelled) m_searchCancelled->store(true);
     delete m_aiDock;
+    if (m_statsWindow)
+        m_statsWindow->persistGeometry();   // 随主窗口退出不走 closeEvent,补落盘
+    delete m_statsWindow;
+    m_usage.flush();   // 统计缓冲落盘(防 3s 防抖未到)
 }
 
 QString MainWindow::welcomeContent() const
@@ -361,8 +503,8 @@ QString MainWindow::welcomeContent() const
 // (设置键 imgDir;历史用过的目录保留映射,旧文档图片不受换库影响)
 QString MainWindow::imagePoolDir() const
 {
-    // 用户指定过的优先;否则跟随文档保存目录(默认 exe/MSWriteData)
-    QString dir = QSettings().value(QStringLiteral("imgDir")).toString();
+    // 用户指定过的优先;否则跟随文档保存目录(默认 MSWriteData/documents)
+    QString dir = AppSettings().value(QStringLiteral("imgDir")).toString();
     if (!dir.isEmpty() && QDir().mkpath(dir))
         return QDir::fromNativeSeparators(dir);
     dir = m_files->defaultSaveDir() + QStringLiteral("/images");
@@ -443,19 +585,45 @@ QString MainWindow::saveImageAsset(const Tab &tab, const QString &base64, const 
 int MainWindow::addTab(const QString &path, const QString &content,
                        FileService::Encoding enc, bool crlf)
 {
+    if(!makeRoomForTab())return -1;
     Tab t;
+    t.openSequence = ++m_nextTabOpenSequence;
     t.path = path;
     t.enc = enc;
     t.crlf = crlf;
     t.host = new WebViewHost(this);
     t.autoSave = new QTimer(t.host);
     t.autoSave->setSingleShot(true);
+    // 最大间隔兜底:防抖定时器每次键入都会重启,连续打字会无限推迟落盘 ——
+    // 脏持续 30s 就强制保存一次,崩溃/断电最多丢 30s 内容
+    t.autoSaveMax = new QTimer(t.host);
+    t.autoSaveMax->setSingleShot(true);
+    t.autoSaveMax->setInterval(30 * 1000);
+    connect(t.autoSaveMax, &QTimer::timeout, this, [this, host = t.host] {
+        auto *tab = tabForHost(host);
+        if (!tab || !tab->dirty || !m_autoSave || tab->choosingSavePath)
+            return;
+        if (tab->saveConflict) return;          // 外部修改未决,不能自动写盘
+        if (!tab->awaitingContent) requestContent(*tab);
+        else tab->autoSaveMax->start(10 * 1000); // 有一次保存正在路上,稍后再试
+    });
+    // 外部修改检测基线:此刻磁盘上的 mtime 是"我们知道的状态"
+    if (!path.isEmpty()) {
+        const QFileInfo fi(path);
+        if (fi.exists()) {
+            t.diskMtime = fi.lastModified();
+            t.mtimeFor = path;
+        }
+    }
     // 打开既有文档:标题从内容直接算(页面编辑中再由 firstLine 消息维护)
     t.titleHint = FileService::titleFromMarkdown(content);
     connect(t.autoSave, &QTimer::timeout, this, [this,host=t.host] {
         auto *tab=tabForHost(host);
-        if(tab && tab->dirty && m_autoSave && !tab->choosingSavePath)
+        if(tab && tab->dirty && m_autoSave && !tab->choosingSavePath) {
+            if (tab->saveConflict) return;      // 磁盘被外部改动且未决:暂停自动保存
+            tab->savingFromAuto = true;
             requestContent(*tab);
+        }
     });
     t.host->showLoading(m_theme, tr("正在打开文档…"));
     const int idx = m_stack->addWidget(t.host);
@@ -468,16 +636,17 @@ int MainWindow::addTab(const QString &path, const QString &content,
     const QJsonObject initial{{"content", content}, {"theme", m_theme},
         {"fontSize", m_fontSize}, {"lineHeight", preferredLineHeight()},
         {"lineNumbers", m_lineNumbers},
+        {"tableClassic", m_tableClassic},
         {"mathMode", m_mathMode},
-        {"preferLatex",m_mathMode != QLatin1String("mathjax")
-            && QSettings().value(QStringLiteral("preferLatex"),false).toBool()}};
+        {"preferLatex",m_mathMode == QLatin1String("markdown")
+            && AppSettings().value(QStringLiteral("preferLatex"),false).toBool()}};
     t.host->setRecoverySnapshot(content, 0);
     t.host->setRecoveryMathMode(m_mathMode,
-        QSettings().value(QStringLiteral("preferLatex"), false).toBool());
+        AppSettings().value(QStringLiteral("preferLatex"), false).toBool());
     t.host->setRecoveryLineHeight(preferredLineHeight());
     const QString bootstrap = QStringLiteral("if(location.origin==='https://app.local'){window.msInitialState=%1;}")
         .arg(QString::fromUtf8(QJsonDocument(initial).toJson(QJsonDocument::Compact)));
-    t.host->start(exeDir + QStringLiteral("/webview-data"),
+    t.host->start(webviewDataDir(),
                   QString::fromLatin1(kVirtualHost),
                   resourcesWebDir(),
                   pageUrl(), bootstrap);
@@ -492,7 +661,7 @@ int MainWindow::addTab(const QString &path, const QString &content,
         const bool handled = screenshot || (alt ? (vk == 0xBB || vk == 0xBD || vk == '0')
             : shift ? QStringLiteral("NSOTFEPW12").contains(QChar(vk))
             : (QStringLiteral("SOPNWQF").contains(QChar(vk))
-               || vk == 0xBF || vk == 0xBB || vk == 0xBD || vk == 0xBC));
+               || vk == 0xBF || vk == 0xBB || vk == 0xBD || vk == 0xBC || vk == 0xC0));
         if (!handled) return false;
         // WebView2 accelerator callbacks are synchronous. Opening a modal
         // dialog or closing its controller here can deadlock/reenter COM.
@@ -503,12 +672,12 @@ int MainWindow::addTab(const QString &path, const QString &content,
         return true;
     });
     // 恢复该文档上次使用的整页缩放(按路径持久化)
-    t.zoom = QSettings().value(QStringLiteral("zoom/") + path, 1.0).toDouble();
+    t.zoom = AppSettings().value(QStringLiteral("zoom/") + path, 1.0).toDouble();
     t.zoom = std::isfinite(t.zoom) ? qBound(0.5, t.zoom, 2.0) : 1.0;
     if (!qFuzzyCompare(t.zoom, 1.0))
         t.host->setZoomFactor(t.zoom);
     // 本文档默认代码语言(按路径持久化,标签页各自独立)
-    t.docLang = QSettings().value(QStringLiteral("doclang/") + path).toString();
+    t.docLang = AppSettings().value(QStringLiteral("doclang/") + path).toString();
 
     // 文档目录虚拟主机:页面内 ./assets/* 图片经它读取
     applyDocDir(t);
@@ -522,12 +691,12 @@ int MainWindow::addTab(const QString &path, const QString &content,
         const auto *tab = tabForHost(host);
         if (!tab) return;
         host->setRecoveryMathMode(m_mathMode,
-            QSettings().value(QStringLiteral("preferLatex"), false).toBool());
+            AppSettings().value(QStringLiteral("preferLatex"), false).toBool());
         host->setRecoveryLineHeight(preferredLineHeight());
         host->runScript(Bridge::call(QStringLiteral("setMathMode"), { m_mathMode }));
         host->runScript(Bridge::call(QStringLiteral("setPreferLatex"), {
-            m_mathMode != QLatin1String("mathjax")
-                && QSettings().value(QStringLiteral("preferLatex"), false).toBool() }));
+            m_mathMode == QLatin1String("markdown")
+                && AppSettings().value(QStringLiteral("preferLatex"), false).toBool() }));
         host->runScript(Bridge::call(QStringLiteral("setDocHost"), { tab->docHost }));
         syncImgMaps();
         host->runScript(QStringLiteral("if(!window.msInitialState){%1}")
@@ -536,6 +705,7 @@ int MainWindow::addTab(const QString &path, const QString &content,
         host->runScript(Bridge::call(QStringLiteral("setFontSize"), { m_fontSize }));
         host->runScript(Bridge::call(QStringLiteral("setLineHeight"), { preferredLineHeight() }));
         host->runScript(Bridge::call(QStringLiteral("setLineNumbers"), { m_lineNumbers }));
+        host->runScript(Bridge::call(QStringLiteral("setTableStyle"), { m_tableClassic }));
         host->runScript(Bridge::call(QStringLiteral("setDocLang"), { tab->docLang }));
         host->runScript(Bridge::call(QStringLiteral("setFocusMode"), { m_focusMode }));
         host->runScript(Bridge::call(QStringLiteral("setTypewriter"), { m_typewriter }));
@@ -557,12 +727,13 @@ int MainWindow::addTab(const QString &path, const QString &content,
     t.host->runScript(QStringLiteral("if(!window.msInitialState){%1}")
         .arg(Bridge::call(QStringLiteral("setMathMode"), { m_mathMode })
              + Bridge::call(QStringLiteral("setPreferLatex"), {
-                 m_mathMode != QLatin1String("mathjax")
-                     && QSettings().value(QStringLiteral("preferLatex"), false).toBool() })
+                 m_mathMode == QLatin1String("markdown")
+                     && AppSettings().value(QStringLiteral("preferLatex"), false).toBool() })
              + Bridge::call(QStringLiteral("setContent"), { content })
              + Bridge::call(QStringLiteral("setTheme"), { m_theme })
              + Bridge::call(QStringLiteral("setFontSize"), { m_fontSize })
-             + Bridge::call(QStringLiteral("setLineNumbers"), { m_lineNumbers })));
+             + Bridge::call(QStringLiteral("setLineNumbers"), { m_lineNumbers })
+             + Bridge::call(QStringLiteral("setTableStyle"), { m_tableClassic })));
     if (!t.docLang.isEmpty())
         t.host->runScript(Bridge::call(QStringLiteral("setDocLang"), { t.docLang }));
     if (m_focusMode)
@@ -678,14 +849,85 @@ bool MainWindow::openPath(const QString &path)
     bool crlf = false;
     const QString content = FileService::readFile(path, &ok, &enc, &crlf);
     if (!ok) {
-        QMessageBox::warning(this, tr("打开失败"), tr("无法读取文件:\n%1").arg(path));
+        // 给用户可行动的错误:区分"打不开"与"编码可疑解不动",后者指向
+        // 以编码重新打开的自救入口
+        QMessageBox::warning(this, tr("打开失败"),
+            tr("无法读取文件:\n%1\n\n若文件来自其他编码(如 Big5 / Shift-JIS),"
+               "请用「文件 → 以编码重新打开」选择正确编码。").arg(path));
         return false;
     }
-    addTab(path, content, enc, crlf);
+    if(addTab(path, content, enc, crlf)<0)return false;
     m_files->pushRecentFile(path);
     m_files->setLastOpenedFile(path);
     statusBar()->showMessage(tr("已打开 %1").arg(QDir::toNativeSeparators(path)), 4000);
     return true;
+}
+
+// 以指定编码重新打开当前文档:磁盘文件不动,按显式编码重新解码并重建
+// 标签(mtime 基线/编码/行尾全部随之更新)。编辑器里未保存的修改会被丢弃,
+// 因此先确认;这是编码嗅探出乱码时唯一的无损自救路径(不写盘就不会毁原稿)
+void MainWindow::reopenFileWithEncoding(FileService::Encoding enc)
+{
+    if (m_flushingSaves) {
+        statusBar()->showMessage(tr("正在保存文档，请稍候…"), 3000);
+        return;
+    }
+    Tab *t = currentTab();
+    if (!t || !t->host || t->path.isEmpty()) {
+        statusBar()->showMessage(tr("请先打开一个 Markdown 文档再使用此功能。"), 3000);
+        return;
+    }
+    static const auto encName = [](FileService::Encoding e) -> QString {
+        switch (e) {
+        case FileService::Encoding::Utf8Bom: return QStringLiteral("UTF-8(BOM)");
+        case FileService::Encoding::Gbk: return QStringLiteral("GBK");
+        case FileService::Encoding::Utf16LE: return QStringLiteral("UTF-16 LE");
+        case FileService::Encoding::Utf16BE: return QStringLiteral("UTF-16 BE");
+        case FileService::Encoding::Utf8:
+        default: return QStringLiteral("UTF-8");
+        }
+    };
+    if (t->dirty) {
+        const auto ret = QMessageBox::question(this, tr("以编码重新打开"),
+            tr("按 %1 重新打开会丢弃编辑器中未保存的修改（磁盘文件不受影响）。继续吗？")
+                .arg(encName(enc)),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (ret != QMessageBox::Yes)
+            return;
+    }
+    bool ok = false, crlf = false;
+    const QString content = FileService::readFileWithEncoding(t->path, enc, &ok, &crlf);
+    if (!ok) {
+        QMessageBox::warning(this, tr("无法解码"),
+            tr("按 %1 无法解码该文件，文档保持原样。请换一种编码再试。").arg(encName(enc)));
+        return;
+    }
+    const QString path = t->path;
+    WebViewHost *const host = t->host;
+    const int idx = indexOfHost(host);
+    if (idx < 0)
+        return;
+    // 无提示关闭旧标签:脏标志已确认丢弃,拦住 closeTab 的保存询问/自动保存
+    if (t->autoSave) t->autoSave->stop();
+    if (t->autoSaveMax) t->autoSaveMax->stop();
+    t->dirty = false;
+    t->awaitingContent = false;
+    t->closeAfterSave = false;
+    t->saveConflict = false;
+    t->savingFromAuto = false;
+    closeTab(idx);
+    const int newIdx = addTab(path, content, enc, crlf);
+    if (newIdx < 0) {
+        // 容量满等极端情况:文档已关却没重开,必须告知而不是静默消失
+        QMessageBox::warning(this, tr("未能重新打开"),
+            tr("原文档已关闭，但新标签创建失败（可能已达 8 个标签上限）：\n%1\n"
+               "请关闭一个标签后重新打开该文件。").arg(path));
+        return;
+    }
+    m_files->pushRecentFile(path);
+    m_files->setLastOpenedFile(path);
+    statusBar()->showMessage(tr("已按 %1 重新打开 %2")
+                                 .arg(encName(enc), QDir::toNativeSeparators(path)), 5000);
 }
 
 // PDF 标签页:独立阅读器(WebViewHost 互斥)
@@ -699,8 +941,11 @@ int MainWindow::addPdfTab(const QString &path)
             tr("无法读取 PDF 文件:\n%1").arg(path));
         return -1;
     }
+    if(!makeRoomForTab()){delete view;return -1;}
     Tab t;
+    t.openSequence = ++m_nextTabOpenSequence;
     t.pdf = view;
+    m_pdfHeaderControls->addWidget(view->takeReaderToolbar(m_pdfHeaderControls));
     t.path = path;
     const int idx = m_stack->addWidget(view);
 
@@ -708,7 +953,7 @@ int MainWindow::addPdfTab(const QString &path)
             [this, view](int page, int total) {
         // 状态栏联动(仅当该标签是当前标签)
         const int cur = currentTabIndex();
-        if (cur >= 0 && cur < m_tabs.size() && m_tabs[cur].pdf == view) {
+        if (cur >= 0 && cur < m_tabs.size() && m_tabs[cur].pdf == view && (!m_pwsWindow || m_contentPages->currentWidget()!=m_pwsWindow)) {
             m_statsLabel->setText(tr("第 %1 / %2 页").arg(page + 1).arg(total));
         }
     });
@@ -720,6 +965,11 @@ int MainWindow::addPdfTab(const QString &path)
         if(!currentTab() || currentTab()->pdf!=view) return;
         ensureAiDock();
         m_aiDock->requestSelection(text,QFileInfo(path).fileName(),page,translate);
+    });
+    // PDF 打印工作台，绑定当前文档
+    connect(view,&PdfViewWidget::printWorkspaceRequested,this,[this,view,path](const QString &,const QString &title,int page) {
+        if(!currentTab() || currentTab()->pdf!=view) return;
+        ensurePrintWorkspace(path,title,page);
     });
 
     const int tabIndex = m_tabs.size();
@@ -735,6 +985,39 @@ int MainWindow::addPdfTab(const QString &path)
     m_files->setLastOpenedFile(path);
     statusBar()->showMessage(tr("已打开 %1").arg(QDir::toNativeSeparators(path)), 4000);
     return tabIndex;
+}
+
+bool MainWindow::makeRoomForTab()
+{
+    constexpr int maximumTabs=8;
+    if(m_reservingTabSlot || m_flushingSaves)return false;
+    if(m_tabs.size()<maximumTabs)return true;
+    QScopedValueRollback<bool> guard(m_reservingTabSlot,true);
+    int oldest=0;
+    for(int i=1;i<m_tabs.size();++i)if(m_tabs[i].openSequence<m_tabs[oldest].openSequence)oldest=i;
+    const QString oldestId=m_tabs[oldest].aiId;
+    QPointer<WebViewHost> host=m_tabs[oldest].host;
+    closeTab(oldest);
+    auto findOldest=[&]{for(int i=0;i<m_tabs.size();++i)if(m_tabs[i].aiId==oldestId)return i;return -1;};
+    oldest=findOldest();
+    if(oldest>=0 && host && m_tabs[oldest].closeAfterSave) {
+        // A Save choice can be asynchronous. Finish the existing save before
+        // admitting the new page, so the live set never briefly grows to nine.
+        const bool saved=flushSaves({host});
+        oldest=findOldest();
+        if(oldest>=0){
+            m_tabs[oldest].closeAfterSave=false;
+            if(saved && !m_tabs[oldest].dirty)closeTab(oldest);
+        }
+    }
+    if(m_tabs.size()<maximumTabs)return true;
+    // 无论哪条拒绝路径都给出可见反馈:静默失败会让用户以为"点了打开没反应"
+    if(oldest>=0) {
+        statusBar()->showMessage(m_tabs[oldest].saveError.isEmpty()
+            ? tr("已保留最早打开的文档，本次不再打开新标签页（最多 8 个）。")
+            : tr("最早打开的文档存在未解决的保存问题，请先处理它再打开新文档。"), 5000);
+    }
+    return false;
 }
 
 void MainWindow::newTab()
@@ -791,6 +1074,12 @@ void MainWindow::closeTab(int index)
         m_closedFiles.append(t.path);
     QWidget *page = t.pdf ? static_cast<QWidget *>(t.pdf)
                           : static_cast<QWidget *>(t.host);
+    if(t.pdf) {
+        QWidget *controls=t.pdf->readerToolbar();
+        m_pdfHeaderControls->removeWidget(controls);
+        controls->hide();
+        controls->setParent(t.pdf); // Keep toolbar lifetime tied to its reader.
+    }
     m_tabs.removeAt(index);
     m_tabbar->removeTab(index);
     m_stack->removeWidget(page);
@@ -809,6 +1098,24 @@ void MainWindow::closeTab(int index)
 
 void MainWindow::switchTab(int index)
 {
+    if(m_zoomLabel)m_zoomLabel->show();
+    if(m_saveLabel)m_saveLabel->show();
+    if (m_contentPages) m_contentPages->setCurrentIndex(0);
+    const bool pdfTab=index>=0 && index<m_tabs.size() && m_tabs[index].pdf;
+    if(m_quickOpenAction)m_quickOpenAction->setShortcut(pdfTab?QKeySequence():QKeySequence(QStringLiteral("Ctrl+P")));
+    if (m_pdfPrintAction) m_pdfPrintAction->setEnabled(pdfTab);
+    if (m_printDocAction) m_printDocAction->setEnabled(!pdfTab);
+    // 导出仅对 Markdown 标签有意义;PDF 标签下此前点击静默无反应
+    if (auto *ex = menuBar()->findChild<QMenu *>(QStringLiteral("exportMenu")))
+        ex->setEnabled(!pdfTab);
+    // AI 写入积压重放:流式写入期间切走的标签,切回后按序补发
+    if (!pdfTab)
+        flushPendingAiWrites();
+    if (m_pdfPrintButton) m_pdfPrintButton->setVisible(pdfTab);
+    if(m_pdfHeaderControls){
+        if(pdfTab)m_pdfHeaderControls->setCurrentWidget(m_tabs[index].pdf->readerToolbar());
+        m_pdfHeaderControls->setVisible(pdfTab);
+    }
     if (index < 0 || index >= m_tabs.size())
         return;
     const Tab &t = m_tabs[index];
@@ -985,6 +1292,19 @@ void MainWindow::markDirty(int index, bool dirty)
         return;
     }
     m_tabs[index].dirty = dirty;
+    if (dirty) {
+        if (!m_tabs[index].dirtySince.isValid())
+            m_tabs[index].dirtySince = QDateTime::currentDateTime();
+        if (m_autoSave && m_tabs[index].autoSaveMax && !m_tabs[index].saveConflict)
+            m_tabs[index].autoSaveMax->start(30 * 1000);
+    } else {
+        // 一次成功保存:清空脏起点、停掉兜底定时器,同时解除外部修改冲突
+        // 暂停(用户已经用一次显式保存对磁盘基线表态)
+        m_tabs[index].dirtySince = QDateTime();
+        if (m_tabs[index].autoSaveMax) m_tabs[index].autoSaveMax->stop();
+        m_tabs[index].saveConflict = false;
+        m_tabs[index].savingFromAuto = false;
+    }
     updateTabText(index);   // 标签文字同步显示/隐藏 ●(与窗口标题一致)
     if (index == currentTabIndex()) {
         updateTitle();
@@ -1021,7 +1341,7 @@ void MainWindow::syncStatusFromTab()
         return;
     }
     m_statsLabel->setText(t->stats.isEmpty() ? QStringLiteral("    ") : t->stats);
-    m_modeLabel->setText(modeLabelText(t->mode == QLatin1String("sv")));
+    m_modeLabel->setText(modeLabelText(t->mode));
     updateSaveIndicator(t->dirty);
     updateZoomLabel(t->zoom);   // 切标签:缩放胶囊跟随该标签
 }
@@ -1087,7 +1407,7 @@ void MainWindow::openFolder()
     m_workspace = dir;
     m_files->setLastWorkspace(dir);
     statusBar()->showMessage(
-        tr("工作区已设为 %1(Ctrl+F 可全库搜索,Ctrl+P 可快速打开)").arg(dir), 4000);
+        tr("工作区已设为 %1(Ctrl+Shift+F 可全库搜索,Ctrl+P 可快速打开)").arg(dir), 4000);
 }
 
 void MainWindow::quickOpen()
@@ -1124,12 +1444,25 @@ bool MainWindow::saveFileAs()
         if (QFileInfo(dest).absoluteFilePath() == QFileInfo(sourcePath).absoluteFilePath()) return true;
         QFile source(sourcePath);
         QSaveFile target(dest);
-        if (!source.open(QIODevice::ReadOnly) || !target.open(QIODevice::WriteOnly)) return false;
+        if (!source.open(QIODevice::ReadOnly) || !target.open(QIODevice::WriteOnly)) {
+            // 静默失败会让菜单看起来"点了没反应":至少在状态栏说明原因
+            statusBar()->showMessage(
+                tr("PDF 另存为失败:无法读取源文件或目标不可写(%1)。").arg(dest), 5000);
+            return false;
+        }
         while (!source.atEnd()) {
             const QByteArray data = source.read(1024 * 1024);
-            if (source.error() != QFile::NoError || target.write(data) != data.size()) return false;
+            if (source.error() != QFile::NoError || target.write(data) != data.size()) {
+                statusBar()->showMessage(tr("PDF 另存为失败:写入中断(%1)。").arg(dest), 5000);
+                return false;
+            }
         }
-        return target.commit();
+        if (!target.commit()) {
+            statusBar()->showMessage(tr("PDF 另存为失败:无法完成写入(%1)。").arg(dest), 5000);
+            return false;
+        }
+        statusBar()->showMessage(tr("PDF 已另存为 %1").arg(dest), 4000);
+        return true;
     }
     const QPointer<WebViewHost> selfHost(t->host);
     if (t->choosingSavePath) return false;
@@ -1145,13 +1478,15 @@ bool MainWindow::saveFileAs()
     const bool closeAfterSave = t->closeAfterSave;
     t->closeAfterSave = false;
     t->autoSave->stop();
-    if (t->awaitingContent && !flushSaves({selfHost})) return false;
+    // 等在途自动保存结束再取内容,避免回包竞态;但 flush 失败(原文件被锁/
+    // 权限等)不拦另存为 —— "另存到别处"正是保存失败时的正确自救动作
+    if (t->awaitingContent) flushSaves({selfHost});
     t = selfHost ? tabForHost(selfHost) : nullptr;
     if (!t) return false;
     QString suggested = t->path;
     if (suggested.isEmpty()) {
         // 新建文档:默认名取文档开头正文;firstLine 消息未到时同步兜底取一次
-        // (打完字立刻 Ctrl+S 也能拿到正确默认名)。保存目录默认 exe/MSWriteData
+        // (打完字立刻 Ctrl+S 也能拿到正确默认名)。保存目录默认 MSWriteData/documents
         refreshTitleHint(*t);
         t = selfHost ? tabForHost(selfHost) : nullptr;
         if (!t) return false;
@@ -1200,18 +1535,21 @@ bool MainWindow::saveFileAs()
     }
 
     const int idx = indexOfHost(t->host);
+    const QString oldPath = t->path;   // 写盘失败时回滚用
     t->path = path;
     t->closeAfterSave = closeAfterSave;
     // 未命名时设的文档默认语言随另存为落到新路径
     if (!t->docLang.isEmpty())
-        QSettings().setValue(QStringLiteral("doclang/") + path, t->docLang);
+        AppSettings().setValue(QStringLiteral("doclang/") + path, t->docLang);
     // The displayed image root changes only after the assets and document are saved.
     updateTabText(idx);     // 保留 ● 脏标记(此刻尚未落盘)
     m_tabbar->setTabToolTip(idx, QDir::toNativeSeparators(path));
     updateTitle();
-    m_files->pushRecentFile(path);
-    m_files->setLastOpenedFile(path);
+    // 最近文件/下次启动恢复的路径:等写盘成功后再登记(见 content 回包),
+    // 否则另存失败后标签、最近列表和 lastFile 全指向一个不存在的文件
     requestContent(*t);
+    t->pendingSaveAsPath = path;
+    t->pendingSaveAsOld = oldPath;
     return true;
 }
 
@@ -1229,6 +1567,7 @@ void MainWindow::requestContent(Tab &tab)
         auto *tab=host ? tabForHost(host) : nullptr;
         if(!tab || !tab->awaitingContent || tab->saveRequest!=request)return;
         tab->awaitingContent=false;tab->closeAfterSave=false;
+        tab->savingFromAuto=false;
         tab->saveError=tr("编辑器未响应，内容尚未保存。请按 Ctrl+S 重试。");
         markDirty(indexOfHost(host),true);
         statusBar()->showMessage(tab->saveError);
@@ -1248,6 +1587,9 @@ bool MainWindow::flushSaves(const QVector<WebViewHost *> &hosts)
         for(auto *host:hosts)if(auto *tab=tabForHost(host);tab && tab->awaitingContent)return;
         loop.quit();
     });
+    // 冻结期间的可见反馈:嵌套循环排除用户输入,页面慢时窗口像"卡死",
+    // 至少让用户知道正在保存而不是没反应
+    statusBar()->showMessage(tr("正在保存未保存的文档…"));
     poll.start();QTimer::singleShot(kSaveWaitMs,&loop,&QEventLoop::quit);
     loop.exec(QEventLoop::ExcludeUserInputEvents);
     m_flushingSaves=false;
@@ -1272,14 +1614,47 @@ void MainWindow::buildMenus()
                     this, &MainWindow::newTab);
     file->addAction(tr("新建窗口(&W)..."), QKeySequence(QStringLiteral("Ctrl+Shift+N")),
                     this, &MainWindow::newWindow);
-    file->addAction(tr("快速打开(&P)..."), QKeySequence(QStringLiteral("Ctrl+P")),
+    m_quickOpenAction = file->addAction(tr("快速打开(&P)..."), QKeySequence(QStringLiteral("Ctrl+P")),
                     this, &MainWindow::quickOpen);
+    m_pdfPrintAction = file->addAction(tr("打印当前 PDF…"), QKeySequence(QStringLiteral("Ctrl+Alt+P")), this, [this] {
+        const Tab *tab=currentTab();
+        if(tab && tab->pdf) ensurePrintWorkspace(tab->pdf->path(),QFileInfo(tab->pdf->path()).fileName(),tab->pdf->currentPage());
+        else statusBar()->showMessage(tr("请先打开 PDF 文档。"),3000);
+    });
+    m_pdfPrintAction->setShortcuts({QKeySequence::Print,QKeySequence(QStringLiteral("Ctrl+Alt+P"))});
+    m_pdfPrintAction->setObjectName(QStringLiteral("printCurrentPdf"));
+    m_pdfPrintAction->setIconText(tr("打印 PDF"));
+    m_pdfPrintAction->setToolTip(tr("打印当前 PDF (Ctrl+P)"));
+    m_pdfPrintAction->setShortcutContext(Qt::WindowShortcut);
+    m_pdfPrintAction->setEnabled(false);
+    // 打印 Markdown 文档:复用导出通道(隐藏导出页渲染完成后调起系统打印
+    // 对话框,Chromium 打印预览)。PDF 标签没有编辑宿主,切换时禁用
+    m_printDocAction = file->addAction(tr("打印当前文档…"), this, [this] {
+        Tab *t = currentTab();
+        if (t && t->host)
+            requestExport(kExportPrint);
+        else
+            statusBar()->showMessage(tr("请先打开要打印的 Markdown 文档。"), 3000);
+    });
     file->addAction(tr("打开(&O)..."), QKeySequence::Open, this, &MainWindow::openFile);
     file->addAction(tr("打开文件夹(&W)..."), QKeySequence(QStringLiteral("Ctrl+Shift+O")),
                     this, &MainWindow::openFolder);
     file->addSeparator();
     file->addAction(tr("保存(&S)"), QKeySequence::Save, this, &MainWindow::saveFile);
     file->addAction(tr("另存为(&A)..."), QKeySequence::SaveAs, this, &MainWindow::saveFileAs);
+    // 以编码重新打开:编码嗅探(Big5/Shift-JIS 等落 GBK 分支)出乱码时的
+    // 自救入口 —— 磁盘文件不动,只换解码方式重建标签
+    QMenu *reopenEnc = file->addMenu(tr("以编码重新打开(&E)"));
+    for (const auto &item : QList<QPair<QString, FileService::Encoding>>{
+             { tr("UTF-8"), FileService::Encoding::Utf8 },
+             { tr("UTF-8(带 BOM)"), FileService::Encoding::Utf8Bom },
+             { tr("GBK / GB18030"), FileService::Encoding::Gbk },
+             { tr("UTF-16 LE"), FileService::Encoding::Utf16LE },
+             { tr("UTF-16 BE"), FileService::Encoding::Utf16BE } }) {
+        reopenEnc->addAction(item.first, this, [this, e = item.second] {
+            reopenFileWithEncoding(e);
+        });
+    }
     file->addSeparator();
     QMenu *recent = file->addMenu(tr("最近文件(&R)"));
     connect(recent, &QMenu::aboutToShow, this, [this, recent] {
@@ -1357,7 +1732,7 @@ void MainWindow::buildMenus()
         else if (t) applyZoom(*t, 1.0);
     });
     view->addSeparator();
-    view->addAction(tr("放大字号(&B2)"), QKeySequence(QStringLiteral("Ctrl+Alt+=")), this, [this] { changeFontSize(+1); });
+    view->addAction(tr("放大字号(&I)"), QKeySequence(QStringLiteral("Ctrl+Alt+=")), this, [this] { changeFontSize(+1); });
     view->addAction(tr("缩小字号(&S)"), QKeySequence(QStringLiteral("Ctrl+Alt+-")), this, [this] { changeFontSize(-1); });
     view->addAction(tr("重置字号(&R)"), QKeySequence(QStringLiteral("Ctrl+Alt+0")), this, [this] { changeFontSize(0); });
     view->addSeparator();
@@ -1366,7 +1741,8 @@ void MainWindow::buildMenus()
     QAction *typewriterAct = view->addAction(tr("打字机模式(&W)"));
     typewriterAct->setCheckable(true);
     view->addSeparator();
-    view->addAction(tr("大纲(&O)"), this, &MainWindow::toggleOutlinePanel);
+    // 旧版这里同时存在「大纲(&O)」和「大纲面板(&O)」两个同名同助记符项
+    // (同一个切换动作),保留带快捷键的一个即可
     view->addAction(tr("查找(&F)"), QKeySequence(QStringLiteral("Ctrl+F")), this, [this] {
         Tab *t = currentTab();
         if (t && t->pdf) t->pdf->startSearch();
@@ -1382,13 +1758,20 @@ void MainWindow::buildMenus()
     view->addSeparator();
     view->addAction(tr("全屏(&F)"), QKeySequence(QStringLiteral("F11")),
                     this, &MainWindow::toggleFullscreen);
-    view->addAction(tr("开发者工具(&V)"), QKeySequence(QStringLiteral("Shift+F12")),
+    // 开发者工具:隐藏功能。默认从菜单里藏起来、无快捷键,DevTools 全局禁用;
+    // Ctrl+~ 验证密码解锁后,菜单项才显示出来(见 promptDevMode)
+    m_devToolsAction = view->addAction(tr("开发者工具(&V)"),
                     this, &MainWindow::openDevTools);
+    m_devToolsAction->setVisible(false);
 
     QMenu *exportMenu = menuBar()->addMenu(tr("导出(&X)"));
+    exportMenu->setObjectName(QStringLiteral("exportMenu"));   // PDF 标签下整单禁用(与打印当前文档一致)
     exportMenu->addAction(tr("HTML(&H)..."), QKeySequence(QStringLiteral("Ctrl+Shift+E")), this, &MainWindow::exportHtml);
+    exportMenu->addAction(tr("HTML 无样式(&N)..."), this, [this] { requestExport(kExportHtmlBare); });
     exportMenu->addAction(tr("PDF(&P)..."), QKeySequence(QStringLiteral("Ctrl+Shift+P")), this, &MainWindow::exportPdf);
     exportMenu->addAction(tr("Word 文档(&W)..."), QKeySequence(QStringLiteral("Ctrl+Shift+W")), this, &MainWindow::exportWord);
+    exportMenu->addAction(tr("纯文本 TXT(&T)..."), this, [this] { requestExport(kExportText); });
+    exportMenu->addAction(tr("图片 PNG(&I)..."), this, [this] { requestExport(kExportImage); });
 
     QMenu *theme = menuBar()->addMenu(tr("主题(&M)"));
     const QList<QPair<QString, QString>> themeDefs = {
@@ -1411,22 +1794,40 @@ void MainWindow::buildMenus()
     m_mathModeAction = settings->addAction(tr("MathJax 公式模式"));
     m_mathModeAction->setObjectName(QStringLiteral("mathMode"));
     m_mathModeAction->setCheckable(true);
-    m_mathModeAction->setChecked(m_mathMode == QLatin1String("mathjax"));
-    m_mathModeAction->setToolTip(tr("只渲染 \\(...\\) 和 \\[...\\]；$...$ 和 $$...$$ 保留原文。"));
-    connect(m_mathModeAction, &QAction::toggled, this, [this](bool enabled) {
-        applyMathMode(enabled ? QStringLiteral("mathjax") : QStringLiteral("markdown"));
+    m_mathModeAction->setChecked(m_mathMode != QLatin1String("markdown"));
+    m_mathModeAction->setToolTip(tr("勾选后渲染 \\(...\\) 和 \\[...\\]（GPT 输出格式）；$...$ 是否渲染由下一项决定。"));
+    // 两个勾选组合出三种模式:MathJax=只渲染 \( \)；双渲染=两族定界符同时渲染
+    auto applyMathChecks = [this] {
+        if (!m_mathModeAction || !m_mathDualAction) return;
+        applyMathMode(m_mathModeAction->isChecked()
+            ? (m_mathDualAction->isChecked() ? QStringLiteral("dual")
+                                             : QStringLiteral("mathjax"))
+            : QStringLiteral("markdown"));
+    };
+    connect(m_mathModeAction, &QAction::toggled, this, [this, applyMathChecks](bool enabled) {
+        if (m_mathDualAction) m_mathDualAction->setEnabled(enabled);
+        applyMathChecks();
+    });
+    m_mathDualAction = settings->addAction(tr("兼容 $ 公式（双渲染）"));
+    m_mathDualAction->setObjectName(QStringLiteral("mathDual"));
+    m_mathDualAction->setCheckable(true);
+    m_mathDualAction->setChecked(m_mathMode == QLatin1String("dual"));
+    m_mathDualAction->setEnabled(m_mathMode != QLatin1String("markdown"));
+    m_mathDualAction->setToolTip(tr("MathJax 模式下同时渲染 $...$ 和 $$...$$，两族定界符共用 MathJax 引擎（同一文档可混用）。"));
+    connect(m_mathDualAction, &QAction::toggled, this, [applyMathChecks](bool) {
+        applyMathChecks();
     });
     m_preferLatexAction=settings->addAction(tr("优先 LaTeX 风格"));
     m_preferLatexAction->setObjectName(QStringLiteral("preferLatex"));
     m_preferLatexAction->setCheckable(true);
-    m_preferLatexAction->setChecked(QSettings().value(QStringLiteral("preferLatex"),false).toBool());
-    m_preferLatexAction->setEnabled(m_mathMode != QLatin1String("mathjax"));
+    m_preferLatexAction->setChecked(AppSettings().value(QStringLiteral("preferLatex"),false).toBool());
+    m_preferLatexAction->setEnabled(m_mathMode == QLatin1String("markdown"));
     connect(m_preferLatexAction,&QAction::toggled,this,[this](bool enabled){
-        QSettings().setValue(QStringLiteral("preferLatex"),enabled);
+        AppSettings().setValue(QStringLiteral("preferLatex"),enabled);
         for(const auto &tab:m_tabs) if(tab.host) {
             tab.host->setRecoveryMathMode(m_mathMode, enabled);
             tab.host->runScript(Bridge::call(QStringLiteral("setPreferLatex"),{
-                enabled && m_mathMode != QLatin1String("mathjax")}));
+                enabled && m_mathMode == QLatin1String("markdown")}));
         }
     });
     m_repairLatexAction=settings->addAction(tr("修复当前文档的 LaTeX"),this,[this]{
@@ -1437,7 +1838,7 @@ void MainWindow::buildMenus()
     m_repairLatexAction->setEnabled(m_mathMode != QLatin1String("mathjax"));
     settings->addSeparator();
     QAction *autoSaveAct = settings->addAction(tr("自动保存(&A)(停笔 2 秒)"), this, [this](bool on) {
-        QSettings().setValue(QStringLiteral("autoSave"), on);
+        AppSettings().setValue(QStringLiteral("autoSave"), on);
         m_autoSave = on;   // 高频路径读成员,不再每次开注册表
         for(Tab &tab:m_tabs)if(tab.autoSave) {
             if(on && tab.dirty)tab.autoSave->start(2000);
@@ -1447,7 +1848,7 @@ void MainWindow::buildMenus()
     });
     autoSaveAct->setCheckable(true);
     autoSaveAct->setObjectName(QStringLiteral("autoSave"));
-    autoSaveAct->setChecked(QSettings().value(QStringLiteral("autoSave"), true).toBool());
+    autoSaveAct->setChecked(AppSettings().value(QStringLiteral("autoSave"), true).toBool());
     settings->addSeparator();
     settings->addAction(tr("放大字号(&B)"), QKeySequence(QStringLiteral("Ctrl+Alt+=")), this, [this] { changeFontSize(+1); });
     settings->addAction(tr("缩小字号(&S)"), QKeySequence(QStringLiteral("Ctrl+Alt+-")), this, [this] { changeFontSize(-1); });
@@ -1479,13 +1880,25 @@ void MainWindow::buildMenus()
     // 代码块行号:两套独立渲染系统 —— 勾上=自研行号列(左槽 40px+行号+编辑高亮列),
     // 不勾=MarkText 式纯代码卡片(左槽 16px,无行号)。默认不勾(默认无行号)。
     QAction *lineNumAct = settings->addAction(tr("代码块行号(&N)"), this, [this](bool on) {
-        QSettings().setValue(QStringLiteral("codeLineNumbers"), on);
+        AppSettings().setValue(QStringLiteral("codeLineNumbers"), on);
         m_lineNumbers = on;   // 新开标签读这个成员,漏了它就拿到切换前的旧状态
         for (const Tab &t : m_tabs)
             if (t.host) t.host->runScript(Bridge::call(QStringLiteral("setLineNumbers"), { on }));
     });
     lineNumAct->setCheckable(true);
-    lineNumAct->setChecked(QSettings().value(QStringLiteral("codeLineNumbers"), false).toBool());
+    lineNumAct->setChecked(AppSettings().value(QStringLiteral("codeLineNumbers"), false).toBool());
+    settings->addSeparator();
+    // 经典表格:默认开(占满宽度/等宽列/清晰边框,对齐 Typora 外观);
+    // 关掉则退回 Vditor 原有渲染(内容撑宽 + 横向滚动),导出同样跟随本开关
+    QAction *tableClassicAct = settings->addAction(tr("经典表格(&T)"), this, [this](bool on) {
+        AppSettings().setValue(QStringLiteral("tableClassic"), on);
+        m_tableClassic = on;   // 新开标签读这个成员
+        for (const Tab &t : m_tabs)
+            if (t.host) t.host->runScript(Bridge::call(QStringLiteral("setTableStyle"), { on }));
+    });
+    tableClassicAct->setObjectName(QStringLiteral("tableClassic"));
+    tableClassicAct->setCheckable(true);
+    tableClassicAct->setChecked(m_tableClassic);
     settings->addSeparator();
     // 本文档默认代码语言:列表底部有快捷入口,这里是正式设置入口
     settings->addAction(tr("本文档默认代码语言(&G)..."), this, [this] {
@@ -1539,9 +1952,9 @@ void MainWindow::buildMenus()
     settings->addAction(tr("图片目录(&I)..."), this, [this] {
         const QString dir = QFileDialog::getExistingDirectory(
             this, tr("选择图片存放目录"),
-            QSettings().value(QStringLiteral("imgDir")).toString());
+            AppSettings().value(QStringLiteral("imgDir")).toString());
         if (!dir.isEmpty()) {
-            QSettings().setValue(QStringLiteral("imgDir"), dir);
+            AppSettings().setValue(QStringLiteral("imgDir"), dir);
             if (!m_imgDirs.contains(dir)) {
                 m_imgDirs.append(dir);
                 syncImgMaps();
@@ -1560,7 +1973,7 @@ void MainWindow::buildMenus()
             return;
         m_files->setDefaultSaveDir(dir);
         // 图片池未手动设置过时也跟随过去
-        if (QSettings().value(QStringLiteral("imgDir")).toString().isEmpty()) {
+        if (AppSettings().value(QStringLiteral("imgDir")).toString().isEmpty()) {
             m_imgDirs.append(imagePoolDir()); // 新池目录进映射表
             syncImgMaps();
         }
@@ -1568,7 +1981,7 @@ void MainWindow::buildMenus()
             tr("文档默认保存到 %1(新建文件与图片都存这里)").arg(dir), 4000);
     });
     // AI 助手的供应商(模型/协议/密钥),与 AI 菜单里的入口同一对话框
-    settings->addAction(tr("AI 供应商(&A)..."), this, [this] { openAiConfig(); });
+    settings->addAction(tr("模型设置(&A)..."), this, [this] { openAiConfig(); });
     settings->addAction(tr("AI 技能目录…"),this,&MainWindow::openAiSkills);
 
     QMenu *help = menuBar()->addMenu(tr("帮助(&H)"));
@@ -1580,17 +1993,21 @@ void MainWindow::buildMenus()
 
     // ---------- AI 菜单(帮助之后) ----------
     QMenu *aiMenu = menuBar()->addMenu(tr("AI(&I)"));
-    m_aiToggleAction = aiMenu->addAction(tr("我的AI助手(&M)"),
+    m_aiToggleAction = aiMenu->addAction(tr("AI助手(&A)"),
                                         QKeySequence(QStringLiteral("F9")),
                                         this, [this] { toggleAiDock(); });
     m_aiToggleAction->setCheckable(true);
-    aiMenu->addAction(tr("AI 供应商(&S)..."), this, [this] { openAiConfig(); });
+    aiMenu->addAction(tr("模型设置(&S)..."), this, [this] { openAiConfig(); });
     aiMenu->addAction(tr("连接诊断(&D)..."), this, [this] { runAiDoctor(); });
     aiMenu->addSeparator();
     aiMenu->addAction(tr("清空对话(&C)"), this, [this] {
         if (m_aiDock)
             m_aiDock->clearConversation();
     });
+
+    // ---------- 统计菜单(书写量统计;界面为网页,逻辑与存储在本机) ----------
+    QMenu *usageMenu = menuBar()->addMenu(tr("统计(&T)"));
+    usageMenu->addAction(tr("使用统计(&S)..."), this, &MainWindow::showUsageStats);
 }
 
 // 整页缩放:WebView2 原生 ZoomFactor(等比缩放整页,含图片/公式渲染),
@@ -1611,9 +2028,9 @@ void MainWindow::applyZoom(Tab &tab, double factor)
     }
     if (!tab.path.isEmpty()) {
         if (qFuzzyCompare(factor, 1.0))
-            QSettings().remove(QStringLiteral("zoom/") + tab.path);
+            AppSettings().remove(QStringLiteral("zoom/") + tab.path);
         else
-            QSettings().setValue(QStringLiteral("zoom/") + tab.path, factor);
+            AppSettings().setValue(QStringLiteral("zoom/") + tab.path, factor);
     }
     if (m_zoomLabel) {
         updateZoomLabel(factor);
@@ -1641,8 +2058,35 @@ bool MainWindow::eventFilter(QObject *obj, QEvent *ev)
 
 void MainWindow::buildStatusBar()
 {
+    // 左下角 Typora 式双按钮:双色分割圆 = 最近文件侧栏、</> = 源码模式。
+    // m_statsLabel(stretch 1)自然被推向右侧,与按钮区隔开
+    auto *sideBtn = new QToolButton(this);
+    sideBtn->setObjectName(QStringLiteral("statusSideBtn"));
+    sideBtn->setToolTip(tr("最近文件"));
+    sideBtn->setCursor(Qt::PointingHandCursor);
+    sideBtn->setIcon(makeSplitCircleIcon());
+    sideBtn->setAutoRaise(true);
+    statusBar()->addWidget(sideBtn);
+    connect(sideBtn, &QToolButton::clicked, this, [this] { toggleRecentDock(); });
+
+    m_srcModeBtn = new QToolButton(this);
+    m_srcModeBtn->setObjectName(QStringLiteral("statusSrcBtn"));
+    m_srcModeBtn->setToolTip(tr("纯源码:只看/改源码(带行号),不对照预览(Ctrl+Shift+/)"));
+    m_srcModeBtn->setCursor(Qt::PointingHandCursor);
+    QFont mono = font();
+    mono.setFamily(QStringLiteral("Consolas"));
+    m_srcModeBtn->setFont(mono);
+    m_srcModeBtn->setText(QStringLiteral("</>"));
+    m_srcModeBtn->setAutoRaise(true);
+    statusBar()->addWidget(m_srcModeBtn);
+    connect(m_srcModeBtn, &QToolButton::clicked, this, [this] { togglePlainSource(); });
+
+    auto *sbGap = new QWidget(this);
+    sbGap->setFixedWidth(12);
+    statusBar()->addWidget(sbGap);
+
     m_statsLabel = new QLabel(QStringLiteral("    "), this);
-    m_modeLabel = new QLabel(modeLabelText(false), this);
+    m_modeLabel = new QLabel(modeLabelText(QStringLiteral("ir")), this);
     m_saveLabel = new QLabel(this);
     m_saveLabel->setObjectName(QStringLiteral("saveStatus"));
     m_saveLabel->setCursor(Qt::PointingHandCursor);
@@ -1661,6 +2105,69 @@ void MainWindow::buildStatusBar()
     applyTheme(m_theme, false);
     // 点击缩放胶囊回到 100%
     m_zoomLabel->installEventFilter(this);
+}
+
+// 双色左右分割圆:左半主题强调色、右半中性灰,外圈描边 ——
+// 与 Typora 的单色圆圈区分(用户要求不要一模一样)
+QIcon MainWindow::makeSplitCircleIcon() const
+{
+    QPixmap pm(32, 32);
+    pm.fill(Qt::transparent);
+    QPainter p(&pm);
+    p.setRenderHint(QPainter::Antialiasing);
+    const QRectF circle(4, 4, 24, 24);
+    const bool dark = m_theme == QLatin1String("dark");
+    p.setPen(Qt::NoPen);
+    p.setBrush(dark ? QColor("#8bbcff") : QColor("#2563eb"));   // 左半:主题强调色
+    p.drawPie(circle, 90 * 16, 180 * 16);
+    p.setBrush(dark ? QColor("#5a6474") : QColor("#b6c0cf"));   // 右半:中性灰
+    p.drawPie(circle, -90 * 16, 180 * 16);
+    p.setBrush(Qt::NoBrush);
+    QPen ring(dark ? QColor("#a3adbd") : QColor("#8a93a3"), 2);
+    p.setPen(ring);
+    p.drawEllipse(circle);
+    return QIcon(pm);
+}
+
+void MainWindow::toggleRecentDock()
+{
+    if (!m_sideDock)
+        return;
+    if (m_sideDock->isVisible()) {
+        m_sideDock->hide();
+        return;
+    }
+    refreshRecentFiles();
+    m_sideDock->show();
+    m_sideDock->raise();
+    m_sideTabs->setCurrentIndex(1);   // 打开默认大纲(Typora 语义)
+}
+
+void MainWindow::refreshRecentFiles()
+{
+    if (!m_recentList)
+        return;
+    QListWidget *list = m_recentList;
+    list->clear();
+    const QStringList files = m_files->recentFiles();
+    for (const QString &f : files) {
+        const QString suffix = QFileInfo(f).suffix().toLower();
+        if (suffix != QLatin1String("md") && suffix != QLatin1String("markdown")
+            && suffix != QLatin1String("mdown") && suffix != QLatin1String("pdf"))
+            continue;   // 侧栏只收录 md/pdf(用户口径)
+        auto *it = new QListWidgetItem(QFileInfo(f).fileName(), list);
+        it->setData(Qt::UserRole, f);
+        it->setToolTip(f);
+        if (suffix == QLatin1String("pdf")) {
+            it->setForeground(QColor("#c0392b"));
+            it->setText(it->text() + QStringLiteral("  ·PDF"));
+        }
+    }
+    if (!list->count()) {
+        auto *empty = new QListWidgetItem(tr("(还没有最近打开的文档)"), list);
+        empty->setFlags(Qt::NoItemFlags);
+        empty->setForeground(QColor("#8a93a3"));
+    }
 }
 
 void MainWindow::applyTheme(const QString &theme, bool persist)
@@ -1691,6 +2198,7 @@ void MainWindow::applyTheme(const QString &theme, bool persist)
     for (auto *child : findChildren<QWidget *>()) child->setPalette(p);
     setStyleSheet(QStringLiteral(R"(
 QMainWindow { background:%1; }
+QWidget#documentHeader, QStackedWidget#pdfHeaderControls { background:%1; border:0; }
 QMenuBar { background:%1; color:%3; padding:4px 8px; border-bottom:1px solid %5; }
 QMenuBar::item { padding:5px 10px; border-radius:5px; background:transparent; }
 QMenuBar::item:selected { background:%6; }
@@ -1714,6 +2222,9 @@ QListWidget::item:selected, QTreeView::item:selected { background:%6; color:%7; 
 QStatusBar { background:%1; color:%4; border-top:1px solid %5; padding:3px 8px; }
 QStatusBar::item { border:0; }
 QStatusBar QLabel { color:%4; padding:2px 5px; }
+QToolButton#pdfPrintEntry { background:%2; color:%3; border:1px solid %5; border-radius:6px; padding:6px 12px; font-weight:600; }
+QToolButton#pdfPrintEntry:hover { background:%6; border-color:%7; }
+QToolButton#pdfPrintEntry:disabled { color:%4; }
 QPushButton { background:%2; color:%3; border:1px solid %5; border-radius:6px; padding:5px 10px; }
 QPushButton:hover { background:%6; border-color:%7; }
 QPushButton:disabled { color:%4; background:%1; }
@@ -1726,7 +2237,11 @@ QScrollBar::handle:vertical:hover { background:%4; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height:0; }
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background:transparent; }
 )").arg(surface, base, ink, muted, line, hover, accent));
+    m_tabbar->setThemePalette(p);
     broadcastTheme();
+    // 标题栏跟随主题:夜间模式下不再是白色系统标题栏(Win11 同时上色)
+    if (HWND hwnd = reinterpret_cast<HWND>(winId()))
+        applyDarkCaption(hwnd, dark, QColor(surface), QColor(ink));
     QString label;
     if (theme == QLatin1String("dark"))
         label = tr("主题:夜间");
@@ -1758,6 +2273,7 @@ QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background:transp
 
 void MainWindow::broadcastTheme()
 {
+    if (m_pwsWindow) m_pwsWindow->setTheme(m_theme);
     for (const Tab &t : m_tabs) {
         if (t.pdf) t.pdf->setTheme(m_theme);
         else if (t.host) {
@@ -1769,12 +2285,14 @@ void MainWindow::broadcastTheme()
     // 切夜间/浅色,AI 面板永远停在旧主题)
     if (m_aiDock)
         m_aiDock->followHostTheme(m_theme != QLatin1String("dark"));
+    if (m_statsWindow)
+        m_statsWindow->setTheme(m_theme);
 }
 
 void MainWindow::changeFontSize(int delta)
 {
     m_fontSize = delta == 0 ? 16 : qBound(12, m_fontSize + delta, 28);
-    QSettings().setValue(QStringLiteral("fontSize"), m_fontSize);
+    AppSettings().setValue(QStringLiteral("fontSize"), m_fontSize);
     for (const Tab &t : m_tabs) {
         if (!t.host) continue;
         t.host->runScript(Bridge::call(QStringLiteral("setFontSize"), { m_fontSize }));
@@ -1792,9 +2310,9 @@ void MainWindow::applyDocLang(Tab &tab, const QString &lang)
     tab.docLang = lang;
     if (!tab.path.isEmpty()) {
         if (lang.isEmpty())
-            QSettings().remove(QStringLiteral("doclang/") + tab.path);
+            AppSettings().remove(QStringLiteral("doclang/") + tab.path);
         else
-            QSettings().setValue(QStringLiteral("doclang/") + tab.path, lang);
+            AppSettings().setValue(QStringLiteral("doclang/") + tab.path, lang);
     }
     tab.host->runScript(Bridge::call(QStringLiteral("setDocLang"), { lang }));
     statusBar()->showMessage(lang.isEmpty()
@@ -1925,13 +2443,27 @@ void MainWindow::onWebMessage(WebViewHost *sender, const QJsonObject &obj)
         tab->rev = obj.value(QStringLiteral("rev")).toInt();
         tab->saveError.clear();
         markDirty(index, true);
-        if(m_autoSave)
+        // 外部修改未决时只标脏,不续自动保存定时器 —— 自动落盘会毁掉磁盘上
+        // 那份外部修改;兜底定时器同样被 saveConflict 拦截
+        if(m_autoSave && !tab->saveConflict && !tab->awaitingContent)
             tab->autoSave->start(2000);
         return;
     }
     if (t == QLatin1String("stats")) {
+        const int words = obj.value(QStringLiteral("words")).toInt();
+        // 书写量统计:逐文档记账(WriteBurstTracker)。口径:
+        //  今日新增 = 今天写下且仍留在文中的字词
+        //  · 写"你好"(2)→删→再写 → 全天仍只记 2(删除今日内容会扣回);
+        //  · 今天写 199;明天删 20(历史)再写到 219 → 明天记 40;
+        //  · 写 100 又全删 → 今日归 0(不是停在 100);
+        //  · 复制粘贴→撤销→重做不重复计;跨天自动重置。
+        // observe 返回正增量(新增)或负增量(删除今日内容),直接调整当日数字。
+        const int delta = tab->usage.observe(
+            words, int(QDate::currentDate().toJulianDay()));
+        if (delta != 0)
+            m_usage.adjustToday(delta);
         tab->stats = tr("字数 %1 · 字符 %2 · 行 %3 · 段%4 列%5  ")
-                         .arg(obj.value(QStringLiteral("words")).toInt())
+                         .arg(words)
                          .arg(obj.value(QStringLiteral("chars")).toInt())
                          .arg(obj.value(QStringLiteral("lines")).toInt())
                          .arg(obj.value(QStringLiteral("cl")).toInt())
@@ -1982,9 +2514,57 @@ void MainWindow::onWebMessage(WebViewHost *sender, const QJsonObject &obj)
                 md.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
                 if (tab->crlf)
                     md.replace(QLatin1Char('\n'), QStringLiteral("\r\n"));
+                // ---- 外部修改检测(P0):磁盘 mtime 与基线不一致 = 其他程序动过文件。
+                // 盲目覆写会静默毁掉外部修改:自动保存/退出冲刷场景只提示并暂停
+                // (flushSaves 排除用户输入,弹框必死等);手动保存弹框让用户决定。
+                bool externalModified = false;
+                if (!newFile && tab->mtimeFor == path && tab->diskMtime.isValid()) {
+                    const QFileInfo fi(path);
+                    externalModified = fi.exists() && fi.lastModified() != tab->diskMtime;
+                }
+                bool overwriteExternal = false;
+                if (externalModified) {
+                    if (tab->savingFromAuto || m_flushingSaves || tab->closeAfterSave) {
+                        tab->saveConflict = true;
+                        if (tab->autoSave) tab->autoSave->stop();
+                        if (tab->autoSaveMax) tab->autoSaveMax->stop();
+                        tab->savingFromAuto = false;
+                        tab->saveError = tr("文件已被其他程序修改，自动保存已暂停。请按 Ctrl+S 选择覆盖，或先另存为。");
+                        markDirty(index, true);
+                        statusBar()->showMessage(tab->saveError);
+                        return;
+                    }
+                    const auto ret = QMessageBox::warning(this, tr("文件已被外部修改"),
+                        tr("%1 在打开之后被其他程序修改过。\n\n覆盖保存会丢弃磁盘上的外部修改；取消则内容仍留在编辑器中，可先另存为。")
+                            .arg(QDir::toNativeSeparators(path)),
+                        QMessageBox::Save | QMessageBox::Cancel, QMessageBox::Cancel);
+                    overwriteExternal = (ret == QMessageBox::Save);
+                    if (!overwriteExternal) {
+                        tab->saveError = tr("已取消覆盖外部修改，内容仍保留在编辑器中，可另存为。");
+                        markDirty(index, true);
+                        statusBar()->showMessage(tab->saveError);
+                        return;
+                    }
+                }
+                tab->savingFromAuto = false;
                 QString imageError;
+                FileService::Encoding usedEnc = tab->enc;
                 if (copyImageAssets(*tab, md, obj.value(QStringLiteral("md")).toString(), path, &imageError)
-                    && FileService::writeFile(path, md, tab->enc)) {
+                    && FileService::writeFile(path, md, tab->enc, &usedEnc)) {
+                    if (usedEnc != tab->enc) {
+                        // GBK 文档出现写不下的字符时整体退回 UTF-8 落盘:
+                        // 同步标签编码,否则状态仍记 Gbk、磁盘已是 UTF-8,
+                        // 下次保存再震荡回去
+                        tab->enc = usedEnc;
+                        statusBar()->showMessage(
+                            tr("文档包含 GBK 无法表示的字符，已改用 UTF-8 保存。"), 6000);
+                    }
+                    // 外部修改检测:写盘成功即重建 mtime 基线
+                    {
+                        const QFileInfo fi(path);
+                        tab->diskMtime = fi.lastModified();
+                        tab->mtimeFor = path;
+                    }
                     tab->saveError.clear();
                     if(newFile) {
                         tab->path=path;
@@ -1992,6 +2572,15 @@ void MainWindow::onWebMessage(WebViewHost *sender, const QJsonObject &obj)
                         m_tabbar->setTabToolTip(index,QDir::toNativeSeparators(path));
                         m_files->pushRecentFile(path);
                         if(index==currentTabIndex())m_files->setLastOpenedFile(path);
+                    }
+                    // 另存为写盘成功:此刻才登记最近文件/下次启动恢复路径
+                    // (saveFileAs 只改了标签,登记延后到这里,失败可回滚)
+                    if (!tab->pendingSaveAsPath.isEmpty()) {
+                        m_files->pushRecentFile(tab->pendingSaveAsPath);
+                        if (index == currentTabIndex())
+                            m_files->setLastOpenedFile(tab->pendingSaveAsPath);
+                        tab->pendingSaveAsPath.clear();
+                        tab->pendingSaveAsOld.clear();
                     }
                     applyDocDir(*tab);
                     QJsonArray imageHosts;
@@ -2022,6 +2611,20 @@ void MainWindow::onWebMessage(WebViewHost *sender, const QJsonObject &obj)
                         }
                     }
                 } else {
+                    // 另存为写盘失败:回滚路径与标签标题(最近文件尚未登记)。
+                    // 否则标签名、最近列表、下次启动恢复全指向不存在的文件
+                    if (!tab->pendingSaveAsPath.isEmpty()) {
+                        tab->path = tab->pendingSaveAsOld;
+                        const int idxAs = indexOfHost(tab->host);
+                        if (idxAs >= 0) {
+                            updateTabText(idxAs);
+                            m_tabbar->setTabToolTip(idxAs, tab->path.isEmpty()
+                                ? QString() : QDir::toNativeSeparators(tab->path));
+                            updateTitle();
+                        }
+                        tab->pendingSaveAsPath.clear();
+                        tab->pendingSaveAsOld.clear();
+                    }
                     tab->closeAfterSave = false;
                     tab->saveError = imageError.isEmpty()
                         ? tr("无法写入 %1。请检查权限或另存为，当前内容仍保留在编辑器中。").arg(QDir::toNativeSeparators(path))
@@ -2041,8 +2644,13 @@ void MainWindow::onWebMessage(WebViewHost *sender, const QJsonObject &obj)
     }
     if (t == QLatin1String("mode")) {
         tab->mode = obj.value(QStringLiteral("value")).toString();
-        if (index == currentTabIndex())
-            m_modeLabel->setText(modeLabelText(tab->mode == QLatin1String("sv")));
+        if (index == currentTabIndex()) {
+            m_modeLabel->setText(modeLabelText(tab->mode));
+            // 状态栏按钮随模式变文案:对照源码 / 纯源码各自显示退出
+            if (m_srcModeBtn)
+                m_srcModeBtn->setText(tab->mode == QLatin1String("src")
+                    ? tr("退出纯源码") : QStringLiteral("</>"));
+        }
         return;
     }
     if (t == QLatin1String("html")) {
@@ -2059,6 +2667,21 @@ void MainWindow::onWebMessage(WebViewHost *sender, const QJsonObject &obj)
             Tab *tb = tabForHost(host);   // 回传者才是导出对象,不一定是当前标签
             if (tb)
                 finishExport(html, tb);
+        });
+        return;
+    }
+    if (t == QLatin1String("text")) {
+        // TXT 导出:纯文本内容回传(与 html 同一套请求号护栏)
+        if (!m_exportBusy || sender != m_exportSource
+            || !SecurityPolicy::nonNegativeInt(obj.value(QStringLiteral("request")))
+            || obj.value(QStringLiteral("request")).toInt() != m_exportRequest) return;
+        if (!obj.value(QStringLiteral("text")).isString()) {
+            resetExport(); statusBar()->showMessage(tr("导出返回了无效内容，请重试"), 5000); return;
+        }
+        const QString text = obj.value(QStringLiteral("text")).toString();
+        QTimer::singleShot(0, this, [this, host = QPointer<WebViewHost>(sender), text, request = m_exportRequest] {
+            if (!host || !m_exportBusy || m_exportSource != host || request != m_exportRequest) return;
+            finishExportText(text);
         });
         return;
     }
@@ -2213,7 +2836,13 @@ void MainWindow::saveImageFromWeb(Tab &tab, int rid, const QString &mime, const 
 
 void MainWindow::newWindow()
 {
-    QProcess::startDetached(QCoreApplication::applicationFilePath(), {});
+    // 新进程必须用独立 WebView2 用户数据目录(见 webviewDataDir):共用
+    // 会让新窗口的浏览器进程创建失败,所有标签卡死在加载态
+    const QString suffix = QStringLiteral("win-%1-%2")
+        .arg(QCoreApplication::applicationPid())
+        .arg(QDateTime::currentMSecsSinceEpoch() % 1000000);
+    QProcess::startDetached(QCoreApplication::applicationFilePath(),
+                            { QStringLiteral("--udf-suffix=") + suffix });
 }
 
 void MainWindow::reopenClosedFile()
@@ -2234,7 +2863,7 @@ void MainWindow::showPrefs()
     // 确定后这里应用:行距下发各标签,座右铭刷新状态栏
     if (!UiDialogs::showPrefs(this, m_theme))
         return;
-    applyMathMode(QSettings().value(QStringLiteral("mathMode")).toString());
+    applyMathMode(AppSettings().value(QStringLiteral("mathMode")).toString());
     const double lh = preferredLineHeight();
     for (const Tab &t : m_tabs) {
         if (!t.host) continue;
@@ -2244,24 +2873,29 @@ void MainWindow::showPrefs()
             host->runScript(QStringLiteral("window.msbridge.resyncDecor()"));
         });
     }
-    m_motto = QSettings().value(QStringLiteral("motto")).toString().trimmed();
+    m_motto = AppSettings().value(QStringLiteral("motto")).toString().trimmed();
     if (auto *t = currentTab())
-        m_modeLabel->setText(t->pdf ? tr("PDF 阅读") : modeLabelText(t->mode == QLatin1String("sv")));
+        m_modeLabel->setText(t->pdf ? tr("PDF 阅读") : modeLabelText(t->mode));
 }
 
 void MainWindow::applyMathMode(const QString &mode)
 {
     m_mathMode = normalizedMathMode(mode);
-    QSettings().setValue(QStringLiteral("mathMode"), m_mathMode);
-    const bool mathjax = m_mathMode == QLatin1String("mathjax");
+    AppSettings().setValue(QStringLiteral("mathMode"), m_mathMode);
+    const bool mathjax = m_mathMode != QLatin1String("markdown");   // mathjax | dual
     if (m_mathModeAction) {
         const QSignalBlocker blocker(m_mathModeAction);
         m_mathModeAction->setChecked(mathjax);
     }
-    if (m_preferLatexAction) m_preferLatexAction->setEnabled(!mathjax);
+    if (m_mathDualAction) {
+        const QSignalBlocker blocker(m_mathDualAction);
+        m_mathDualAction->setChecked(m_mathMode == QLatin1String("dual"));
+        m_mathDualAction->setEnabled(mathjax);
+    }
+    if (m_preferLatexAction) m_preferLatexAction->setEnabled(m_mathMode == QLatin1String("markdown"));
     if (m_repairLatexAction) m_repairLatexAction->setEnabled(!mathjax);
-    const bool preferLatex = !mathjax
-        && QSettings().value(QStringLiteral("preferLatex"), false).toBool();
+    const bool preferLatex = m_mathMode == QLatin1String("markdown")
+        && AppSettings().value(QStringLiteral("preferLatex"), false).toBool();
     for (const Tab &tab : m_tabs) {
         if (!tab.host) continue;
         tab.host->setRecoveryMathMode(m_mathMode, preferLatex);
@@ -2272,10 +2906,12 @@ void MainWindow::applyMathMode(const QString &mode)
 }
 
 // 状态栏左侧的模式位:有座右铭时用座右铭替代「所见即所得」(源码模式/PDF 除外)
-QString MainWindow::modeLabelText(bool sourceMode) const
+QString MainWindow::modeLabelText(const QString &mode) const
 {
-    if (sourceMode)
+    if (mode == QLatin1String("sv"))
         return tr("源码模式");
+    if (mode == QLatin1String("src"))
+        return tr("纯源码");
     return m_motto.isEmpty() ? tr("所见即所得") : m_motto;
 }
 
@@ -2284,15 +2920,28 @@ void MainWindow::showWelcome()
 {
     WelcomeOverlay welcome(this);
     welcome.exec();
-    m_motto = QSettings().value(QStringLiteral("motto")).toString().trimmed();
+    m_motto = AppSettings().value(QStringLiteral("motto")).toString().trimmed();
     if (auto *t = currentTab())
-        m_modeLabel->setText(modeLabelText(t->mode == QLatin1String("sv")));
+        m_modeLabel->setText(modeLabelText(t->mode));
 }
 
 void MainWindow::toggleOutlinePanel()
 {
     if (auto *t = currentTab(); t && t->pdf) { t->pdf->toggleOutline(); return; }
-    m_outline->setVisible(!m_outline->isVisible());
+    // Ctrl+1:侧栏没开 → 开并切到大纲页;已开在大纲页 → 收起
+    if (!m_sideDock)
+        return;
+    if (!m_sideDock->isVisible()) {
+        refreshRecentFiles();
+        m_sideDock->show();
+        m_sideTabs->setCurrentIndex(1);
+        return;
+    }
+    if (m_sideTabs->currentIndex() == 1) {
+        m_sideDock->hide();
+        return;
+    }
+    m_sideTabs->setCurrentIndex(1);
 }
 
 void MainWindow::globalSearch()
@@ -2303,16 +2952,36 @@ void MainWindow::globalSearch()
 void MainWindow::toggleSourceMode()
 {
     Tab *t = currentTab();
-    if (t && t->host)
-        t->host->runScript(QStringLiteral("window.msbridge.toggleMode()"));
+    if (!t || !t->host) return;
+    // 纯源码开着时 Ctrl+/ 先退纯源码(回到进入前的模式)
+    if (t->mode == QLatin1String("src")) {
+        t->host->runScript(QStringLiteral("window.msbridge.setPlainSource(false)"));
+        return;
+    }
+    t->host->runScript(QStringLiteral("window.msbridge.toggleMode()"));
+}
+
+// 纯源码:只看/改源码(行号),不对照预览 —— 与对照源码模式独立
+void MainWindow::togglePlainSource()
+{
+    Tab *t = currentTab();
+    if (!t || !t->host) return;
+    const bool on = t->mode != QLatin1String("src");
+    t->host->runScript(QStringLiteral("window.msbridge.setPlainSource(%1)")
+        .arg(on ? QLatin1String("true") : QLatin1String("false")));
 }
 
 void MainWindow::toggleFullscreen()
 {
-    if (isFullScreen())
-        showNormal();
-    else
+    if (isFullScreen()) {
+        // 退出全屏恢复进入前的窗口状态:无条件 showNormal 会把"最大化
+        // + F11 + F11"的用户窗口缩小,记不住原状是老问题
+        if (m_fullscreenWasMax) showMaximized();
+        else showNormal();
+    } else {
+        m_fullscreenWasMax = isMaximized();
         showFullScreen();
+    }
 }
 
 void MainWindow::openDevTools()
@@ -2320,6 +2989,36 @@ void MainWindow::openDevTools()
     Tab *t = currentTab();
     if (t && t->host)
         t->host->openDevTools();
+}
+
+// 隐藏入口:Ctrl+`(反引号)。未解锁时弹密码框(默认 mswrite,可经
+// QSettings devPassword 覆盖),验证通过才解锁开发者模式 —— 菜单项出现、
+// 全局 DevTools 开关打开、之后 Ctrl+~ 直接打开 DevTools。解锁仅本次运行有效。
+void MainWindow::promptDevMode()
+{
+    if (m_devMode) {   // 已解锁:变成直接打开 DevTools 的快捷键
+        openDevTools();
+        return;
+    }
+    bool ok = false;
+    const QString pwd = QInputDialog::getText(this, tr("开发者模式"),
+        tr("输入访问密码:"), QLineEdit::Password, QString(), &ok);
+    if (!ok)
+        return;
+    const QString expected = AppSettings().value(QStringLiteral("devPassword"),
+                                               QStringLiteral("mswrite")).toString();
+    if (pwd != expected) {
+        statusBar()->showMessage(tr("密码不正确"), 3000);
+        qWarning() << "Mswrite: 开发者模式密码验证失败";
+        return;
+    }
+    m_devMode = true;
+    WebViewHost::setDevToolsEnabled(true);
+    if (m_devToolsAction)
+        m_devToolsAction->setVisible(true);
+    statusBar()->showMessage(
+        tr("开发者模式已开启(本次运行有效):Shift+F12 或 视图→开发者工具"), 6000);
+    qWarning() << "Mswrite: 开发者模式已解锁(密码验证通过)";
 }
 
 void MainWindow::handlePickImage()
@@ -2528,6 +3227,12 @@ void MainWindow::onSearchRequested(const QString &scope, const QString &query)
         Tab *t = currentTab();
         if (t && t->host) {
             t->host->runScript(Bridge::call(QStringLiteral("searchInDoc"), { query }));
+        } else if (t && t->pdf) {
+            // PDF 阅读器有自己的搜索(Ctrl+F):这里静默跳过会让用户以为
+            // "按了回车没反应",明确指路
+            m_search->showStatus(tr("当前是 PDF 标签,请用 Ctrl+F 在阅读器内搜索"));
+        } else {
+            m_search->showStatus(tr("请先打开一个文档"));
         }
         return;
     }
@@ -2600,9 +3305,20 @@ void MainWindow::onSearchDocResult(int blockIndex)
 // 导出
 // ---------------------------------------------------------------------------
 
-QString MainWindow::composeExportHtml(const QString &bodyHtml, const Tab &tab)
+QString MainWindow::composeExportHtml(const QString &bodyHtml, const Tab &tab, bool bare)
 {
     const QString webDir = resourcesWebDir();
+    const QString title = !tab.path.isEmpty() ? QFileInfo(tab.path).completeBaseName()
+                                              : tr("未命名");
+    // 无样式 HTML(Typora 同名导出):只保留语义标签 + KaTeX 最小 CSS,
+    // 公式仍可读;其余样式全部不注入,交给使用方自行排版
+    if (bare) {
+        return QStringLiteral("<!DOCTYPE html>\n<html lang=\"zh-CN\">\n<head>\n<meta charset=\"utf-8\">\n")
+            + QStringLiteral("<title>") + title.toHtmlEscaped() + QStringLiteral("</title>\n")
+            + QStringLiteral("<style>\n") + katexExportCss(webDir)
+            + QStringLiteral("\n</style>\n</head>\n<body>\n<article class=\"vditor-reset\">\n")
+            + bodyHtml + QStringLiteral("\n</article>\n</body>\n</html>\n");
+    }
     // 主题相关的四个 CSS 按 (webDir, 主题) 缓存:导出不应每次都做 4 次盘读
     static QHash<QString, QStringList> baseCssCache;
     const QString cssKey = webDir + QLatin1Char('\n') + m_theme;
@@ -2665,7 +3381,7 @@ body.ms-export .ms-export-article{max-width:856px;margin:0 auto;padding:40px 28p
 body.ms-export .vditor-reset{font-size:var(--ms-font-size,16px);line-height:1.75;}
 body.ms-export .vditor-reset blockquote{border-left:none;color:inherit;background:rgba(91,141,239,0.07);border-radius:8px;padding:8px 14px;margin:10px 0;}
 body.ms-export .vditor-reset pre{margin:8px 0;padding:12px 16px;border-radius:6px;overflow:auto;line-height:inherit;background:var(--code-background,#f6f8fa)!important;}
-body.ms-export .vditor-reset pre code{display:block;padding:0!important;background:transparent!important;white-space:pre;max-height:none!important;}
+body.ms-export .vditor-reset pre code{display:block;padding:0!important;background:transparent!important;white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word;max-height:none!important;}
 body.ms-export .vditor-reset code{font-family:"Cascadia Code","JetBrains Mono",Consolas,"Courier New",monospace;}
 body.ms-export .vditor-reset > .language-math,body.ms-export .vditor-reset div.language-math{margin:6px 0!important;padding:2px 0;text-align:center;background:transparent!important;min-height:1.25em;}
 body.ms-export .vditor-reset > .language-math .katex-display,body.ms-export .vditor-reset div.language-math .katex-display{margin:0!important;display:flex!important;align-items:center;justify-content:center;}
@@ -2688,12 +3404,26 @@ body.ms-export .ms-export-article{max-width:none;padding:0;}
 /* Slice the original box at page breaks: only the first/last fragments have
    borders. Visible overflow lets long code blocks paginate normally. */
 body.ms-export .vditor-reset pre:has(>code){border:0;border-top:0.75pt solid #000;border-bottom:0.75pt solid #000;border-radius:0;box-decoration-break:slice;-webkit-box-decoration-break:slice;overflow:visible;break-inside:auto;}
+/* 长代码行必须换行:固定 A4 纵向无缩放时,超宽行会整体被裁掉而不是折行 */
+body.ms-export .vditor-reset pre code{white-space:pre-wrap!important;overflow-wrap:anywhere!important;word-break:break-word!important;}
 }
 )CSS").arg(m_fontSize);
     css << exportCss;
+    // 经典表格跟随设置:导出页同样占满宽度、按内容分配列宽、清晰边框与表头底色
+    if (m_tableClassic) {
+        const bool darkTable = m_theme == QLatin1String("dark");
+        css << QStringLiteral(
+            "body.ms-export .vditor-reset table{display:table!important;width:100%!important;"
+            "table-layout:auto;border-collapse:collapse!important;margin:12px 0;"
+            "overflow:visible!important;}\n"
+            "body.ms-export .vditor-reset table th,body.ms-export .vditor-reset table td{"
+            "border:1px solid %1!important;padding:8px 13px!important;line-height:1.7!important;vertical-align:middle;"
+            "text-align:left;white-space:normal;overflow-wrap:anywhere;min-width:3em;}\n"
+            "body.ms-export .vditor-reset table th{background:%2!important;font-weight:600;}\n"
+            "body.ms-export .vditor-reset table tbody tr:nth-child(2n){background:transparent!important;}\n")
+            .arg(darkTable ? "#3c3c3c" : "#d0d7de", darkTable ? "#252526" : "#f6f8fa");
+    }
 
-    const QString title = !tab.path.isEmpty() ? QFileInfo(tab.path).completeBaseName()
-                                                 : tr("未命名");
     const QString varBlock = (m_theme == QLatin1String("dark"))
                                  ? darkVars
                                  : (m_theme == QLatin1String("paper") ? paperVars : vars);
@@ -2717,8 +3447,12 @@ void MainWindow::exportWord() { requestExport(kExportWord); }
 void MainWindow::requestExport(int kind)
 {
     Tab *t = currentTab();
-    if (!t || !t->host)
+    if (!t || !t->host) {
+        // PDF 标签没有编辑器宿主:给一句反馈而不是静默吞掉(菜单已禁用,
+        // 这里兜住快捷键/程序化调用)
+        statusBar()->showMessage(tr("PDF 标签不支持导出，请切换到 Markdown 文档"), 4000);
         return;
+    }
     if (m_exportBusy) {
         statusBar()->showMessage(tr("正在导出，请等待当前导出完成"), 3000);
         return;
@@ -2727,7 +3461,10 @@ void MainWindow::requestExport(int kind)
     m_exportSource = t->host;
     m_exportKind = kind;
     const int request = ++m_exportRequest;
-    t->host->runScript(QStringLiteral("window.msbridge.requestHtml(%1)").arg(request));
+    // TXT 走纯文本提取(不走渲染 HTML 管线);其余取渲染后 HTML
+    t->host->runScript(kind == kExportText
+        ? Bridge::call(QStringLiteral("requestText"), { request })
+        : QStringLiteral("window.msbridge.requestHtml(%1)").arg(request));
     QTimer::singleShot(30000, this, [this, request] {
         if (m_exportBusy && m_exportRequest == request && m_exportKind >= 0) {
             resetExport();
@@ -2740,6 +3477,9 @@ void MainWindow::resetExport()
 {
     m_exportBusy = false;
     m_exportKind = -1;
+    m_exportPrintPending = false;
+    m_exportImagePending = false;
+    m_exportImageTarget.clear();
     m_exportSource.clear();
     m_exportPdfTarget.clear();
     m_exportNavPending = false;
@@ -2763,30 +3503,39 @@ void MainWindow::finishExport(const QString &bodyHtml, Tab *tab)
                              ? (docTab.titleHint.isEmpty() ? tr("未命名")
                                                            : docTab.titleHint)
                              : QFileInfo(docTab.path).completeBaseName();
+    // 打印不需要保存目标:其余类型弹另存为,打印直接走渲染 + 系统打印对话框
+    const bool toPrinter = kind == kExportPrint;
     QString filter;
     if (kind == kExportPdf)
         filter = tr("PDF 文档 (*.pdf)");
     else if (kind == kExportWord)
         filter = tr("Word 文档 (*.doc)");
+    else if (kind == kExportImage)
+        filter = tr("PNG 图片 (*.png)");
     else
         filter = tr("HTML 页面 (*.html *.htm)");
 
-    QString target = QFileDialog::getSaveFileName(this, tr("导出"),
-        (docTab.path.isEmpty() ? m_files->defaultSaveDir() : QFileInfo(docTab.path).absolutePath())
-            + QStringLiteral("/")
-            + base + (kind == kExportPdf ? QStringLiteral(".pdf")
-                       : kind == kExportWord ? QStringLiteral(".doc")
-                                             : QStringLiteral(".html")),
-        filter);
-    if (target.isEmpty()) {
-        resetExport();
-        return;
+    QString target;
+    if (!toPrinter) {
+        target = QFileDialog::getSaveFileName(this, tr("导出"),
+            (docTab.path.isEmpty() ? m_files->defaultSaveDir() : QFileInfo(docTab.path).absolutePath())
+                + QStringLiteral("/")
+                + base + (kind == kExportPdf ? QStringLiteral(".pdf")
+                           : kind == kExportWord ? QStringLiteral(".doc")
+                           : kind == kExportImage ? QStringLiteral(".png")
+                                                 : QStringLiteral(".html")),
+            filter);
+        if (target.isEmpty()) {
+            resetExport();
+            return;
+        }
+        if (QFileInfo(target).suffix().isEmpty())
+            target += kind == kExportPdf ? QStringLiteral(".pdf")
+                : kind == kExportWord ? QStringLiteral(".doc")
+                : kind == kExportImage ? QStringLiteral(".png") : QStringLiteral(".html");
     }
-    if (QFileInfo(target).suffix().isEmpty())
-        target += kind == kExportPdf ? QStringLiteral(".pdf")
-            : kind == kExportWord ? QStringLiteral(".doc") : QStringLiteral(".html");
 
-    QString doc = composeExportHtml(bodyHtml, docTab);
+    QString doc = composeExportHtml(bodyHtml, docTab, kind == kExportHtmlBare);
 
     // 图片路径统一还原/转换:
     //   内部虚拟域 URL(imgpool*/doc*)与原始绝对路径都可能出现
@@ -2803,7 +3552,8 @@ void MainWindow::finishExport(const QString &bodyHtml, Tab *tab)
             const QString hostUrl = QStringLiteral("https://") + m.host + QLatin1Char('/');
             const QString fileUrl = QUrl::fromLocalFile(QDir(m.dir).absolutePath()
                                     + QLatin1Char('/')).toString(QUrl::FullyEncoded);
-            if (kind == kExportPdf) {
+            // 打印/导出 PDF/长图同:虚拟域 URL 保留(导出页已映射)
+            if (kind == kExportPdf || toPrinter || kind == kExportImage) {
                 doc.replace(fileUrl, hostUrl);
             } else {
                 doc.replace(hostUrl, fileUrl);
@@ -2811,25 +3561,29 @@ void MainWindow::finishExport(const QString &bodyHtml, Tab *tab)
         }
     }
 
-    if (kind == kExportPdf) {
-        // 写临时页 → 导出页加载 → 打印 PDF
+    if (kind == kExportPdf || toPrinter || kind == kExportImage) {
+        m_exportPrintPending = toPrinter;
+        m_exportImagePending = kind == kExportImage;
+        m_exportImageTarget = target;
+        // 写临时页 → 导出页加载 → (打印:系统打印对话框 / PDF:落盘)
         const QString exeDir = QCoreApplication::applicationDirPath();
-        QDir().mkpath(exeDir + QStringLiteral("/export-tmp"));
+        QDir().mkpath(AppData::cacheDir() + QStringLiteral("/export-tmp"));
         m_exportAlternates = !m_exportAlternates;
         const QString name = QStringLiteral("/export-%1.html")
                                  .arg(m_exportAlternates ? 'a' : 'b');
         const QByteArray bytes = doc.toUtf8();
-        QFile f(exeDir + QStringLiteral("/export-tmp") + name);
+        QFile f(AppData::cacheDir() + QStringLiteral("/export-tmp") + name);
         if (!f.open(QIODevice::WriteOnly | QIODevice::Truncate)
             || f.write(bytes) != bytes.size()) {
             QMessageBox::warning(this, tr("导出失败"), tr("无法写入临时导出页"));
             resetExport();
             return;
         }
-        qWarning() << "Mswrite: 临时导出页已写" << (exeDir + "/export-tmp" + name)
+        qWarning() << "Mswrite: 临时导出页已写" << (AppData::cacheDir() + "/export-tmp" + name)
                 << doc.size() << "字符";
         f.close(); // Flush before the browser starts requesting the export page.
-        m_exportPdfTarget = target;
+        m_exportPdfTarget = toPrinter ? QStringLiteral("__print__")
+                          : kind == kExportImage ? QStringLiteral("__image__") : target;
         ensureExportHost();
         if (!docTab.docHost.isEmpty()) m_exportHost->addHostMapping(docTab.docHost, docTab.docDir);
         // 映射必须在每次导出时补:导出宿主只创建一次,映射是创建时登记的,
@@ -2839,6 +3593,10 @@ void MainWindow::finishExport(const QString &bodyHtml, Tab *tab)
             if (!t.docHost.isEmpty() && !t.docDir.isEmpty())
                 m_exportHost->addHostMapping(t.docHost, t.docDir);
         }
+        // 图片池目录同样要补:用户可能在首次导出之后又新增了图片目录,
+        // 导出宿主创建时登记的映射不含新池,后续 PDF/PNG 导出会裂图
+        for (const ImgMap &m : m_imgMaps)
+            m_exportHost->addHostMapping(m.host, m.dir);
         const QString url = QStringLiteral("https://export.local/export-%1.html")
                                 .arg(m_exportAlternates ? 'a' : 'b');
         m_exportHost->setAlwaysVisible(true);
@@ -2850,7 +3608,10 @@ void MainWindow::finishExport(const QString &bodyHtml, Tab *tab)
                                   qMax(0, height() - eh - 16), ew, eh);
         m_exportHost->show();
         m_exportHost->raise();
-        statusBar()->showMessage(tr("正在导出 PDF..."), 0);
+        // 三条出口文案:打印对话框 / 长图 / PDF 落盘
+        statusBar()->showMessage(toPrinter ? tr("正在打开打印对话框…")
+                           : kind == kExportImage ? tr("正在渲染长图…")
+                                                  : tr("正在导出 PDF..."), 0);
         if (m_exportHost->isPageReady()) {
             m_exportHost->navigate(url);
         } else {
@@ -2860,7 +3621,8 @@ void MainWindow::finishExport(const QString &bodyHtml, Tab *tab)
         QTimer::singleShot(30000, this, [this, request = m_exportRequest] {
             if (m_exportBusy && m_exportRequest == request && !m_exportPdfTarget.isEmpty()) {
                 resetExport();
-                statusBar()->showMessage(tr("PDF 导出页加载超时，请重试"), 5000);
+                // 通用文案:该看门狗同时服务 PDF/打印/长图,写死"PDF"会误导
+                statusBar()->showMessage(tr("导出页加载超时，请重试"), 5000);
             }
         });
         return;
@@ -2887,12 +3649,43 @@ void MainWindow::finishExport(const QString &bodyHtml, Tab *tab)
     statusBar()->showMessage(ok ? tr("已导出 %1").arg(target) : tr("导出失败:无法写入 %1").arg(target), 5000);
 }
 
+// TXT 导出:纯文本另存(文件名推导与 finishExport 同源;内容不经 HTML 管线)
+void MainWindow::finishExportText(const QString &text)
+{
+    m_exportKind = -1;   // 消费掉本轮导出类型
+    const Tab docTab = tabForHost(m_exportSource) ? *tabForHost(m_exportSource) : Tab{};
+    const QString base = docTab.path.isEmpty()
+                             ? (docTab.titleHint.isEmpty() ? tr("未命名") : docTab.titleHint)
+                             : QFileInfo(docTab.path).completeBaseName();
+    QString target = QFileDialog::getSaveFileName(this, tr("导出纯文本"),
+        (docTab.path.isEmpty() ? m_files->defaultSaveDir() : QFileInfo(docTab.path).absolutePath())
+            + QStringLiteral("/") + base + QStringLiteral(".txt"),
+        tr("纯文本 (*.txt)"));
+    if (target.isEmpty()) {
+        resetExport();
+        return;
+    }
+    if (QFileInfo(target).suffix().isEmpty())
+        target += QStringLiteral(".txt");
+    QSaveFile f(target);
+    if (!f.open(QIODevice::WriteOnly)) {
+        resetExport();
+        QMessageBox::warning(this, tr("导出失败"), tr("无法写入:\n%1").arg(target));
+        return;
+    }
+    const QByteArray bytes = (text + QStringLiteral("\n")).toUtf8();
+    const bool ok = f.write(bytes) == bytes.size() && f.commit();
+    resetExport();
+    statusBar()->showMessage(ok ? tr("已导出 %1").arg(target)
+                                : tr("导出失败:无法写入 %1").arg(target), 5000);
+}
+
 void MainWindow::ensureExportHost()
 {
     if (m_exportHost)
         return;
     const QString exeDir = QCoreApplication::applicationDirPath();
-    const QString tmpDir = exeDir + QStringLiteral("/export-tmp");
+    const QString tmpDir = AppData::cacheDir() + QStringLiteral("/export-tmp");
     QDir().mkpath(tmpDir);
 
     m_exportHost = new WebViewHost(this);
@@ -2906,7 +3699,7 @@ void MainWindow::ensureExportHost()
     if (const Tab *ct = currentTab(); ct && !ct->docHost.isEmpty() && !ct->docDir.isEmpty())
         m_exportHost->addHostMapping(ct->docHost, ct->docDir);
     m_exportHost->hide(); // 待导出时再显示
-    m_exportHost->start(exeDir + QStringLiteral("/webview-data"),
+    m_exportHost->start(webviewDataDir(),
                         QString::fromLatin1(kVirtualHost), resourcesWebDir(),
                         QStringLiteral("about:blank"));
 
@@ -2929,6 +3722,64 @@ void MainWindow::ensureExportHost()
             m_exportHost->waitRendered([this, target, request = m_exportRequest] {
                 if (!m_exportBusy || request != m_exportRequest) return;
                 qWarning() << "Mswrite: 渲染等待完成,开始打印";
+                // 长图:量出整篇内容高度,把导出宿主拉成整页大小再整页截图
+                if (m_exportImagePending) {
+                    m_exportImagePending = false;
+                    m_exportHost->evalWithResult(QStringLiteral(
+                        "(function(){var a=document.querySelector('.ms-export-article');"
+                        "return String(a?Math.ceil(Math.max(a.scrollHeight,"
+                        "document.documentElement.scrollHeight)):600);})()"),
+                        [this, request](const QString &raw) {
+                            if (!m_exportBusy || request != m_exportRequest) return;
+                            const int h = unquoteJsonString(raw).trimmed().toInt();
+                            const int measured = h > 0 ? h : 600;
+                            const int height = qBound(200, measured, 16000);
+                            if (measured > 16000) {
+                                // 截断必须可见:静默截断让用户拿到"少一截"的长图
+                                // 还以为导出成功(内容丢失)。指明改用 PDF 分页导出
+                                QMessageBox::information(this, tr("长图已被截断"),
+                                    tr("文档高度约 %1 像素，超出单张长图 16000 像素上限，"
+                                       "底部约 %2 像素的内容未包含在图片中。\n\n"
+                                       "如需完整内容，请改用「导出 → PDF」分页导出。")
+                                        .arg(measured).arg(measured - 16000));
+                            }
+                            // 940 = 正文 856 + 内边距 56 + 滚动余量:窄了会裁掉右缘;
+                            // 右缘锚定,截图闪现时不遮左侧正文
+                            m_exportHost->setGeometry(qMax(0, width() - 940 - 16), 8, 940, height);
+                            m_exportHost->raise();
+                            // 布局稳定一拍再截,否则图片底部缺失
+                            QTimer::singleShot(500, this, [this, request] {
+                                if (!m_exportBusy || request != m_exportRequest) return;
+                                m_exportHost->capturePreviewToFile(m_exportImageTarget,
+                                    [this, request](bool ok, HRESULT hr) {
+                                        if (!m_exportBusy || request != m_exportRequest) return;
+                                        if (ok)
+                                            statusBar()->showMessage(
+                                                tr("已导出长图 %1").arg(m_exportImageTarget), 5000);
+                                        else
+                                            statusBar()->showMessage(
+                                                tr("导出图片失败(错误码见 mswrite.log)"), 5000);
+                                        resetExport();
+                                    });
+                            });
+                        });
+                    return;
+                }
+                // 打印:调起系统打印对话框(Chromium 打印预览),不落盘
+                if (m_exportPrintPending) {
+                    m_exportPrintPending = false;
+                    m_exportHost->showPrintUI([this, request](bool ok, HRESULT hr) {
+                        if (!m_exportBusy || request != m_exportRequest) return;
+                        if (ok)
+                            statusBar()->showMessage(
+                                tr("已在打印对话框中打开,选择打印机即可打印"), 6000);
+                        else
+                            statusBar()->showMessage(
+                                tr("打开打印对话框失败(错误码见 mswrite.log)"), 5000);
+                        resetExport();
+                    });
+                    return;
+                }
                 m_exportHost->printToPdf(target, [this, target, request](bool okPdf, HRESULT hr) {
                     if (!m_exportBusy || request != m_exportRequest) return;
                     if (okPdf) {
@@ -3033,7 +3884,8 @@ bool MainWindow::handleAccelerator(int vk, bool ctrl, bool shift, bool alt)
         if (ft) ft->host->runScript(QStringLiteral("window.msbridge.openFind()"));
         return true;
     }
-    case 0xBF:   return toggleSourceMode(), true;       // Ctrl+/ 源码模式
+    case 0xBF:   if (shift) return togglePlainSource(), true;   // Ctrl+Shift+/ 纯源码
+                 return toggleSourceMode(), true;             // Ctrl+/ 源码模式
     case 0xBB: {  // Ctrl+= 整页放大(Typora 语义)
         Tab *zt = currentTab();
         if (zt) applyZoom(*zt, zt->zoom + 0.05);
@@ -3045,6 +3897,10 @@ bool MainWindow::handleAccelerator(int vk, bool ctrl, bool shift, bool alt)
         return true;
     }
     case 0xBC:   return showPrefs(), true;              // Ctrl+, 偏好设置
+    case 0xC0: { // Ctrl+`(反引号):隐藏入口 —— 验证密码解锁开发者模式
+        promptDevMode();
+        return true;
+    }
     default:     return false;                          // 其余放行给页面
     }
 }
@@ -3065,7 +3921,7 @@ void MainWindow::ensureAiDock()
     // 口右侧;有则恢复用户上次的位置(旧版本默认 883x1096 比不少屏幕还高,
     // 曾把超大几何存进设置 —— 恢复后超出当前屏幕时按屏幕钳回)
     const QRect aiAvail = screen() ? screen()->availableGeometry() : QRect();
-    if (QSettings().value(QStringLiteral("aiGeometry")).toByteArray().isEmpty()) {
+    if (AppSettings().value(QStringLiteral("aiGeometry")).toByteArray().isEmpty()) {
         const QRect mg = geometry();
         int w = qRound(mg.width() * 2.0 / 3.0);
         int h = mg.height();
@@ -3111,12 +3967,138 @@ void MainWindow::ensureAiDock()
         openAiConfig(m_aiDock, m_aiDock->isLightTheme() ? QStringLiteral("light") : QStringLiteral("dark"));
     });
     connect(m_aiDock, &AiChatDock::skillsRequested, this, &MainWindow::openAiSkills);
+    // ---------- AI 流式写入:工作线程 → 编辑页 ----------
+    // 只认发起请求时的标签(aiId);切换文档/切到 PDF 后事件入队,切回重放。
+    // AI 写入事件统一入口:目标标签非当前(或未就绪)时事件按序入队,
+    // 切回后重放 —— 静默丢弃会让 aiChain 残留旧锚点,下次写入落错位置
+    const auto aiWriteTarget = [this](const QString &documentId) -> WebViewHost * {
+        Tab *t = currentTab();
+        if (!t || !t->host || t->pdf || t->aiId != documentId || !t->host->isPageReady())
+            return nullptr;
+        return t->host;
+    };
+    const auto deliverAiWrite = [this, aiWriteTarget](int kind, const QString &id, const QString &text) {
+        if (WebViewHost *host = aiWriteTarget(id)) {
+            flushPendingAiWrites();   // 先补发积压,保持顺序
+            switch (kind) {
+            case 0: host->runScript(QStringLiteral("window.msbridge.aiWriteBegin()")); break;
+            case 1: host->runScript(Bridge::call(QStringLiteral("aiWriteChunk"), { text })); break;
+            case 2: host->runScript(Bridge::call(QStringLiteral("aiWriteRepair"), { text })); break;
+            case 3: host->runScript(QStringLiteral("window.msbridge.aiWriteSegment()")); break;
+            case 4: host->runScript(QStringLiteral("window.msbridge.aiWriteFinish()")); break;
+            case 5: host->runScript(QStringLiteral("window.msbridge.aiWriteTurnStart()")); break;
+            }
+            return;
+        }
+        if (m_aiPendingDocId != id) {
+            m_aiPendingWrites.clear();
+            m_aiPendingDocId = id;
+        }
+        if (kind == 0) m_aiPendingWrites.clear();   // 新一轮 begin:作废旧积压
+        // 防膨胀:相邻 chunk 合并(aiWriteChunk 语义 = 顺序追加,合并等价)
+        if (m_aiPendingWrites.size() > 2000) {
+            QVector<AiPendingWrite> merged;
+            for (const auto &w : m_aiPendingWrites) {
+                if (w.kind == 1 && !merged.isEmpty() && merged.last().kind == 1)
+                    merged.last().text += w.text;
+                else
+                    merged.append(w);
+            }
+            m_aiPendingWrites = merged;
+        }
+        if (m_aiPendingWrites.size() > 4000 && kind == 1)
+            return;   // 仍超限(极端长答):丢最新增量,优先保序
+        m_aiPendingWrites.append({ kind, text });
+    };
+    const auto runAiWriteKind = [this](WebViewHost *host, int kind, const QString &text) {
+        switch (kind) {
+        case 0: host->runScript(QStringLiteral("window.msbridge.aiWriteBegin()")); break;
+        case 1: host->runScript(Bridge::call(QStringLiteral("aiWriteChunk"), { text })); break;
+        case 2: host->runScript(Bridge::call(QStringLiteral("aiWriteRepair"), { text })); break;
+        case 3: host->runScript(QStringLiteral("window.msbridge.aiWriteSegment()")); break;
+        case 4: host->runScript(QStringLiteral("window.msbridge.aiWriteFinish()")); break;
+        case 5: host->runScript(QStringLiteral("window.msbridge.aiWriteTurnStart()")); break;
+        }
+    };
+    connect(m_aiDock, &AiChatDock::writeBegin, this,
+            [this, deliverAiWrite](const QString &id) { deliverAiWrite(0, id, QString()); });
+    // 流式增量合帧:60ms 内的多段增量合并成一次脚本下发(见 m_aiWriteBuf 注释)
+    m_aiWriteFlush = new QTimer(this);
+    m_aiWriteFlush->setSingleShot(true);
+    m_aiWriteFlush->setInterval(60);
+    const auto flushWriteBuf = [this, deliverAiWrite] {
+        if (m_aiWriteBuf.isEmpty())
+            return;
+        const QString id = m_aiWriteDocId;
+        const QString text = m_aiWriteBuf;
+        m_aiWriteBuf.clear();
+        deliverAiWrite(1, id, text);   // 目标不在当前标签时自动入队,切回重放
+    };
+    connect(m_aiWriteFlush, &QTimer::timeout, this, flushWriteBuf);
+    connect(m_aiDock, &AiChatDock::writeChunk, this,
+            [this, flushWriteBuf, deliverAiWrite](const QString &id, const QString &chunk) {
+        if (chunk.isEmpty())
+            return;
+        if (m_aiWriteDocId != id && !m_aiWriteBuf.isEmpty()) {
+            // 缓冲还属于上一个文档:先按旧归属冲刷再切换(冲刷被拒即丢弃)
+            flushWriteBuf();
+            m_aiWriteBuf.clear();
+        }
+        m_aiWriteDocId = id;
+        m_aiWriteBuf += chunk;
+        if (!m_aiWriteFlush->isActive())
+            m_aiWriteFlush->start();
+    });
+    // 修复/段边界/收尾必须先把 60ms 合帧缓冲冲刷出去 —— 否则末尾
+    // 最后一个增量还在 m_aiWriteBuf 里,repair/finish 先到:finish 复位
+    // 链路后,迟到的尾块会另起一条链插到用户当前光标处(表格/公式末尾
+    // 被截断或整段不输出,正是这个时序造成的)
+    connect(m_aiDock, &AiChatDock::writeRepair, this,
+            [this, flushWriteBuf, deliverAiWrite](const QString &id, const QString &text) {
+        flushWriteBuf();
+        deliverAiWrite(2, id, text);   // 修复必须排在本段全部增量之后
+    });
+    connect(m_aiDock, &AiChatDock::writeSegment, this,
+            [this, flushWriteBuf, deliverAiWrite](const QString &id) {
+        flushWriteBuf();
+        deliverAiWrite(3, id, QString());   // 段边界必须排在本段全部增量之后
+    });
+    connect(m_aiDock, &AiChatDock::writeTurnStart, this,
+            [this, flushWriteBuf, deliverAiWrite](const QString &id) {
+        flushWriteBuf();
+        deliverAiWrite(5, id, QString());   // 新轮次:编辑器记录本轮起点
+    });
+    connect(m_aiDock, &AiChatDock::writeFinish, this,
+            [this, flushWriteBuf, deliverAiWrite](const QString &id) {
+        flushWriteBuf();
+        deliverAiWrite(4, id, QString());
+    });
     // 菜单勾选态跟随窗口可见性
     connect(m_aiDock, &AiChatDock::visibilityChanged, this, [this](bool visible) {
         if (m_aiToggleAction && m_aiToggleAction->isChecked() != visible)
             m_aiToggleAction->setChecked(visible);
     });
     applyCurrentAiProvider();
+}
+
+void MainWindow::flushPendingAiWrites()
+{
+    if (m_aiPendingWrites.isEmpty())
+        return;
+    Tab *t = currentTab();
+    if (!t || !t->host || t->pdf || t->aiId != m_aiPendingDocId || !t->host->isPageReady())
+        return;
+    for (const auto &w : m_aiPendingWrites) {
+        switch (w.kind) {
+        case 0: t->host->runScript(QStringLiteral("window.msbridge.aiWriteBegin()")); break;
+        case 1: t->host->runScript(Bridge::call(QStringLiteral("aiWriteChunk"), { w.text })); break;
+        case 2: t->host->runScript(Bridge::call(QStringLiteral("aiWriteRepair"), { w.text })); break;
+        case 3: t->host->runScript(QStringLiteral("window.msbridge.aiWriteSegment()")); break;
+        case 4: t->host->runScript(QStringLiteral("window.msbridge.aiWriteFinish()")); break;
+        case 5: t->host->runScript(QStringLiteral("window.msbridge.aiWriteTurnStart()")); break;
+        }
+    }
+    m_aiPendingWrites.clear();
 }
 
 void MainWindow::toggleAiDock()
@@ -3169,7 +4151,7 @@ void MainWindow::runAiDoctor()
     const AiProvider p = m_aiStore.current() ? *m_aiStore.current() : AiProvider();
     if (p.apiKey.isEmpty()) {
         QMessageBox::information(this, tr("AI 连接诊断"),
-                                  tr("还没有配置当前供应商,先在「AI 供应商」里添加或导入。"));
+                                  tr("还没有配置当前模型,先在「模型设置」里添加或导入。"));
         return;
     }
     statusBar()->showMessage(tr("AI 连接诊断中…"), 0);
@@ -3181,6 +4163,28 @@ void MainWindow::runAiDoctor()
                                  AiDoctor::format(watcher->result()));
     });
     watcher->setFuture(QtConcurrent::run([p] { return AiDoctor::run(p); }));
+}
+
+// PDF 打印工作台嵌入主窗口，保留原有导航。
+void MainWindow::ensurePrintWorkspace(const QString &path, const QString &title, int page)
+{
+    if(m_pwsWindow && m_contentPages->currentWidget()==m_pwsWindow)return;
+    if (!m_pwsWindow) {
+        m_pwsWindow = new Pws::PdfPrintWorkspaceWindow(m_contentPages);
+        m_contentPages->addWidget(m_pwsWindow);
+        connect(m_pwsWindow, &Pws::PdfPrintWorkspaceWindow::closeRequested,
+                this, [this] { switchTab(currentTabIndex()); });
+    }
+    m_pwsWindow->setTheme(m_theme);
+    m_contentPages->setCurrentWidget(m_pwsWindow);
+    m_pwsWindow->openPath(path);
+    m_pwsWindow->setActivePage(page);
+    statusBar()->clearMessage();
+    m_statsLabel->setText(tr("PDF 打印"));
+    m_modeLabel->setText(tr("打印预览"));
+    m_zoomLabel->hide();
+    m_saveLabel->hide();
+    Q_UNUSED(title);
 }
 
 void MainWindow::applyCurrentAiProvider()
@@ -3226,6 +4230,32 @@ QJsonObject MainWindow::aiDocumentContext()
 void MainWindow::openAiSkills()
 {
     UiDialogs::showSkills(this,m_theme);
+}
+
+// 使用统计:懒创建网页窗口,每次打开重新下发快照(数据量极小,
+// 界面全部由 resources/web/stats.* 渲染;C++ 只提供数据与存储)。
+// 启动 1.5 秒后预热(后台加载页面不亮窗)—— 此前首次打开要等
+// WebView2 控制器冷启动,窗口先弹出、内容几秒后才出现(黑屏)
+StatsWindow *MainWindow::ensureStatsWindow()
+{
+    if (!m_statsWindow)
+        m_statsWindow = new StatsWindow(resourcesWebDir(), m_theme);
+    m_statsWindow->setTheme(m_theme);
+    m_statsWindow->setStats(m_usage.snapshot());
+    return m_statsWindow;
+}
+
+void MainWindow::showUsageStats()
+{
+    StatsWindow *w = ensureStatsWindow();
+    // 页面未就绪(预热未完成):先不亮窗,就绪后自动弹出带内容的窗口
+    if (!w->isReady()) {
+        w->setShowOnReady();
+        return;
+    }
+    w->show();
+    w->raise();
+    w->activateWindow();
 }
 
 void MainWindow::readAiDocument(const QJsonObject &request,std::function<void(AiDocumentResult)> cb)
@@ -3295,7 +4325,17 @@ void MainWindow::readAiDocument(const QJsonObject &request,std::function<void(Ai
 
 void MainWindow::closeEvent(QCloseEvent *event)
 {
-    if(m_flushingSaves) {event->ignore();return;}
+    if (m_pwsWindow && m_pwsWindow->isBusy()) {
+        statusBar()->showMessage(tr("正在处理打印数据，请取消任务或等待处理完成后关闭。"), 5000);
+        event->ignore(); return;
+    }
+    if(m_flushingSaves) {
+        // 冲刷期间系统仍会派发 WM_CLOSE(任务栏右键"关闭"),静默吞掉会像
+        // "点了没反应";明确告知用户等这一轮保存结束
+        statusBar()->showMessage(tr("正在保存文档，请稍候…"), 3000);
+        event->ignore();
+        return;
+    }
     if(m_autoSave) {
         QVector<WebViewHost *> hosts;
         for(const Tab &tab:m_tabs)if(tab.host && (tab.dirty || tab.awaitingContent))hosts.append(tab.host);
@@ -3363,18 +4403,21 @@ void MainWindow::closeEvent(QCloseEvent *event)
         const QRect avail = this->screen() ? this->screen()->availableGeometry() : QRect();
         const bool sane = avail.isEmpty()
                           || (g.width() >= 600 && g.height() >= 400 && avail.intersects(g));
-        QSettings geo;
+        QSettings geo = AppSettings();
         if (sane)
             geo.setValue(QStringLiteral("geometry"), saveGeometry());
         else
             geo.remove(QStringLiteral("geometry"));
         geo.setValue(QStringLiteral("windowState"), saveState());
         // 每文档一粒缩放键,不清理就永久累积;顺手删掉文件已不存在的
+        // (zoom/ 编辑器缩放、doclang/ 默认语言、pdfpage/ pdfzoom/ PDF 阅读记忆)
         const QStringList keys = geo.allKeys();
         for (const QString &key : keys) {
             const bool isZoom = key.startsWith(QStringLiteral("zoom/"));
             const bool isDocLang = key.startsWith(QStringLiteral("doclang/"));
-            if (!isZoom && !isDocLang)
+            const bool isPdfPage = key.startsWith(QStringLiteral("pdfpage/"));
+            const bool isPdfZoom = key.startsWith(QStringLiteral("pdfzoom/"));
+            if (!isZoom && !isDocLang && !isPdfPage && !isPdfZoom)
                 continue;
             const QString file = key.mid(isZoom ? 5 : 8);
             if (!QFileInfo::exists(file))
@@ -3384,5 +4427,6 @@ void MainWindow::closeEvent(QCloseEvent *event)
     if (const Tab *t = currentTab(); t && !t->path.isEmpty())
         m_files->setLastOpenedFile(t->path);
 
+    m_usage.flush();   // 书写量统计落盘(防抖定时器可能还没到)
     QMainWindow::closeEvent(event);
 }

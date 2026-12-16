@@ -38,7 +38,8 @@ body {
 }
 .vditor-reset pre { background: var(--code-background) !important; }
 
-::selection { background: rgba(184, 134, 11, 0.22); }
+/* 纸白主题:暖色低饱和选中,与米色纸面协调 */
+::selection { background: #e9dfc4; color: inherit; }
 
 ::-webkit-scrollbar { width: 10px; height: 10px; }
 ::-webkit-scrollbar-thumb { background: #d0c9b4; border-radius: 5px; }

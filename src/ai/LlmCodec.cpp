@@ -750,6 +750,15 @@ void LlmCodec::StreamAssembler::appendToolArgs(int index, const QByteArray &data
     if (!reservePayload(replace ? data.size() - args.size() : data.size())) return;
     if (replace) args = data;
     else args += data;
+    // 流式写入:把参数增量交给上层。个别网关先吐参数、后给工具名 ——
+    // 名字未到时把本段缓存进 unstreamed,名字一到立即补发,
+    // 保证上层看到与网络字节序一致的完整参数流(流式写入不丢字)
+    if (!sink_.onToolArgs)
+        return;
+    if (tools_[index].name.isEmpty())
+        tools_[index].unstreamed += data;
+    else
+        sink_.onToolArgs(index, tools_[index].name, data, replace);
 }
 
 void LlmCodec::StreamAssembler::applyAnthropic(const QJsonObject &obj)
@@ -874,8 +883,14 @@ void LlmCodec::StreamAssembler::applyOpenAi(const QJsonObject &obj)
             tools_[index].id = id;
         const QJsonObject fn = o.value(QStringLiteral("function")).toObject();
         const QString name = fn.value(QStringLiteral("name")).toString();
-        if (!name.isEmpty())
+        if (!name.isEmpty()) {
             tools_[index].name = name;
+            // 名字刚到:先补发之前缓存的参数增量,再继续收新增量
+            if (!tools_[index].unstreamed.isEmpty() && sink_.onToolArgs) {
+                sink_.onToolArgs(index, name, tools_[index].unstreamed, false);
+                tools_[index].unstreamed.clear();
+            }
+        }
         appendToolArgs(index, fn.value(QStringLiteral("arguments")).toString().toUtf8());
     }
 }
@@ -933,8 +948,14 @@ void LlmCodec::StreamAssembler::applyGemini(const QJsonObject &obj)
     if (out_.toolCalls.size() + part.toolCalls.size() > kMaxToolSlots) {
         assemblyError_ = QStringLiteral("Too many streamed tool calls"); return;
     }
-    for (const auto &call : part.toolCalls)
-        if (!reservePayload(QJsonDocument(call.input).toJson(QJsonDocument::Compact).size())) return;
+    for (int i = 0; i < part.toolCalls.size(); ++i) {
+        const auto &call = part.toolCalls.at(i);
+        const QByteArray argsJson = QJsonDocument(call.input).toJson(QJsonDocument::Compact);
+        if (!reservePayload(argsJson.size())) return;
+        // Gemini 每帧给的是完整参数(累计值):按整体替换上报
+        if (sink_.onToolArgs && !call.name.isEmpty())
+            sink_.onToolArgs(out_.toolCalls.size() + i, call.name, argsJson, true);
+    }
     out_.toolCalls += part.toolCalls;
     if (obj.contains("usageMetadata")) { out_.inputTokens = part.inputTokens; out_.outputTokens = part.outputTokens; }
     if (!part.model.isEmpty()) out_.model = part.model;

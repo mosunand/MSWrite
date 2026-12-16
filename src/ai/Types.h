@@ -33,11 +33,34 @@ struct ChatMessage {
     QString toolCallId;    // tool result
     QString toolName;
     QVector<AiAttach> images;    // user 消息的图片附件
+    // 只由 dispatch 压入的"用户提问"消息:工具轮产生的 pageImages user 消息
+    // 不置位。重新生成按它定位截断点(UI 行号与历史长度不是一回事)
+    bool fromUser = false;
 };
+
+// 重新生成的截断点定位:第 ordinal(0 基)条 fromUser 消息的下标。
+// 纯函数(供单测与 AiWorker 共用),找不到返回 -1。
+inline int regenTargetIndex(const QVector<ChatMessage> &history, int ordinal)
+{
+    if (ordinal < 0)
+        return -1;
+    int seen = -1;
+    for (int i = 0; i < history.size(); ++i) {
+        if (history.at(i).fromUser) {
+            ++seen;
+            if (seen == ordinal)
+                return i;
+        }
+    }
+    return -1;
+}
 
 struct StreamSink {
     std::function<void(const QString&)> onThinking;
     std::function<void(const QString&)> onText;
+    // 工具参数增量(流式写入用):index = 本轮流内工具槽位,name = 工具名,
+    // data = 本次到达的参数片段(replace=true 表示整体替换,如 Gemini/Responses)
+    std::function<void(int index, const QString &name, const QByteArray &data, bool replace)> onToolArgs;
 };
 
 // 单个模型的独立配置(一个供应商/网址下可挂多个模型,逐个配置)

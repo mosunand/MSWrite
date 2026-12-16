@@ -51,6 +51,10 @@ SearchDock::SearchDock(QWidget *parent)
         m_scopeValue = m_scope->currentData().toString();
         if (m_scopeValue.isEmpty())
             m_scopeValue = QStringLiteral("workspace");
+        // 切范围必须清掉旧结果:不清的话列表里还是另一范围的命中,
+        // 点它会按旧范围的行为打开文件/滚动,与下拉框显示的范围不符
+        m_results->clear();
+        showStatus(tr("回车搜索"));
     });
     // connect 发生在 addItem 之后,上面的信号那时已经发过了 —— 必须在此显式
     // 取一次当前值,否则用户不动下拉框直接回车,scope() 会返回空串。

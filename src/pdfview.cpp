@@ -1,8 +1,9 @@
 // pdfview.cpp — see pdfview.h.
 //
-// 结构:左侧目录侧栏(可收) + 右侧 PdfMultiPageView(连续滚动、文字选择) + 底部工具栏(翻页/缩放/搜索)。
+// 结构:左侧目录侧栏(可收) + 右侧 PdfMultiPageView(连续滚动、文字选择) + 工具栏(由主窗口托管到顶部，独立使用时在底部)。
 // 键盘:PageUp/Down 翻页,Home/End 首/末页,Ctrl+F 搜索,Ctrl+=/-/0 缩放。
 
+#include "fileservice.h"
 #include "pdfview.h"
 #include "uiicons.h"
 
@@ -11,6 +12,8 @@
 #include <QQuickWidget>
 #include <QQuickItem>
 #include <QClipboard>
+#include <QElapsedTimer>
+#include <QInputDialog>
 #include <QMenu>
 #include <QSplitter>
 #include <QUrl>
@@ -32,6 +35,7 @@
 #include <functional>
 #include <QtMath>
 #include <QSpinBox>
+#include <QSettings>
 #include <QTimer>
 #include <QTreeView>
 #include <QVBoxLayout>
@@ -85,6 +89,11 @@ PdfViewWidget::PdfViewWidget(QWidget *parent)
     cl->setSpacing(0);
 
     m_doc = new QPdfDocument(this);
+    // 阅读记忆防抖:页码/缩放变化后 400ms 落盘一次,不在每次滚动上写注册表
+    m_readMemTimer = new QTimer(this);
+    m_readMemTimer->setSingleShot(true);
+    m_readMemTimer->setInterval(400);
+    connect(m_readMemTimer, &QTimer::timeout, this, &PdfViewWidget::saveReadMemory);
     m_qualityTimer = new QTimer(this);
     m_qualityTimer->setSingleShot(true);
     m_qualityTimer->setInterval(60);
@@ -97,6 +106,9 @@ PdfViewWidget::PdfViewWidget(QWidget *parent)
     connect(m_outlineTree, &QTreeView::collapsed, this, [this] { m_outlineTimer->start(); });
     m_view = new QQuickWidget(content);
     m_view->setObjectName(QStringLiteral("pdfReader"));
+    // 正文可选中:悬停显示文本光标(I 形),而不是默认箭头(Typora/阅读器习惯)。
+    // QML 页面里没有自定义 cursor 的项,统一落到本控件的光标上。
+    m_view->setCursor(Qt::IBeamCursor);
     m_view->setResizeMode(QQuickWidget::SizeRootObjectToView);
     m_view->setSource(QUrl(QStringLiteral("qrc:/pdf/Reader.qml")));
     m_view->setFocusPolicy(Qt::StrongFocus);
@@ -223,6 +235,7 @@ PdfViewWidget::PdfViewWidget(QWidget *parent)
         auto *pages=group(QStringLiteral("pdfPagesGroup"));
         auto *pl=qobject_cast<QHBoxLayout *>(pages->layout());
         m_prevBtn = mkBtn("prev", tr("上一页 (PageUp)"), pages);
+        m_prevBtn->setFixedSize(22,28);
         connect(m_prevBtn, &QToolButton::clicked, this, [this] {
             const int cur = currentPage();
             if (cur > 0)
@@ -230,6 +243,7 @@ PdfViewWidget::PdfViewWidget(QWidget *parent)
         });
 
         m_nextBtn = mkBtn("next", tr("下一页 (PageDown)"), pages);
+        m_nextBtn->setFixedSize(22,28);
         connect(m_nextBtn, &QToolButton::clicked, this, [this] {
             const int cur = currentPage();
             if (cur < pageCount() - 1)
@@ -240,7 +254,8 @@ PdfViewWidget::PdfViewWidget(QWidget *parent)
         m_pageSpin->setObjectName(QStringLiteral("pdfPageNumber"));
         m_pageSpin->setButtonSymbols(QAbstractSpinBox::NoButtons);
         m_pageSpin->setKeyboardTracking(false);
-        m_pageSpin->setFixedSize(42, 30);
+        m_pageSpin->setFixedSize(30, 28);
+        QFont pageFont(QStringLiteral("Segoe UI"));pageFont.setPixelSize(13);m_pageSpin->setFont(pageFont);
         m_pageSpin->setMinimum(1);
         m_pageSpin->setAlignment(Qt::AlignCenter);
         m_pageSpin->setToolTip(tr("跳到指定页"));
@@ -251,16 +266,21 @@ PdfViewWidget::PdfViewWidget(QWidget *parent)
 
         m_pageLabel = new QLabel(tr("/ 0"), pages);
         m_pageLabel->setObjectName(QStringLiteral("pdfPageTotal"));
+        QFont compactFont(QStringLiteral("Segoe UI"));compactFont.setPixelSize(12);m_pageLabel->setFont(compactFont);
+        pl->setContentsMargins(2,2,2,2);pl->setSpacing(2);
         pl->addWidget(m_prevBtn); pl->addWidget(m_pageSpin); pl->addWidget(m_pageLabel); pl->addWidget(m_nextBtn);
         auto *zoom=group(QStringLiteral("pdfZoomGroup"));
         auto *zl=qobject_cast<QHBoxLayout *>(zoom->layout());
         auto *zoomOutBtn = mkBtn("minus", tr("缩小 (Ctrl+-)"),zoom);
         connect(zoomOutBtn, &QToolButton::clicked, this, &PdfViewWidget::zoomOut);
         auto *zoomInBtn = mkBtn("plus", tr("放大 (Ctrl+=)"),zoom);
+        zoomOutBtn->setFixedSize(24,28);zoomInBtn->setFixedSize(24,28);
+        zl->setContentsMargins(2,2,2,2);zl->setSpacing(1);
         connect(zoomInBtn, &QToolButton::clicked, this, &PdfViewWidget::zoomIn);
         m_zoomLabel=new QLabel(QStringLiteral("100%"),zoom);
         m_zoomLabel->setObjectName(QStringLiteral("pdfZoomValue"));
-        m_zoomLabel->setAlignment(Qt::AlignCenter); m_zoomLabel->setFixedWidth(48);
+        m_zoomLabel->setFont(compactFont);
+        m_zoomLabel->setAlignment(Qt::AlignCenter);m_zoomLabel->setFixedWidth(QFontMetrics(compactFont).horizontalAdvance(QStringLiteral("999%"))+6);
         zl->addWidget(zoomOutBtn); zl->addWidget(m_zoomLabel); zl->addWidget(zoomInBtn);
         auto *fit=group(QStringLiteral("pdfFitGroup"));
         auto *fl=qobject_cast<QHBoxLayout *>(fit->layout());
@@ -270,11 +290,22 @@ PdfViewWidget::PdfViewWidget(QWidget *parent)
         connect(m_fitWidthBtn, &QToolButton::clicked, this, &PdfViewWidget::zoomFitWidth);
         connect(m_fitPageBtn, &QToolButton::clicked, this, &PdfViewWidget::zoomFitPage);
         fl->addWidget(m_fitWidthBtn); fl->addWidget(m_fitPageBtn);
+        // 打印:与"目录"同款的文字按钮,一眼可见(打印视图内呈按下态)
+        auto *printBtn = mkBtn("page", tr("打开打印工作台 (Ctrl+P)"), bar);
+        printBtn->setObjectName(QStringLiteral("pdfPrintButton"));
+        printBtn->setText(tr("打印"));
+        printBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        printBtn->setFixedWidth(76);
+        connect(printBtn, &QToolButton::clicked, this, [this] {
+            if (m_loaded)
+                emit printWorkspaceRequested(m_path, QFileInfo(m_path).fileName(), currentPage());
+        });
+        m_printBtn = printBtn;
         bl->addWidget(m_outlineBtn); bl->addWidget(searchBtn);
         bl->addStretch();
         bl->addWidget(pages);
         bl->addStretch();
-        bl->addWidget(zoom); bl->addWidget(fit);
+        bl->addWidget(zoom); bl->addWidget(fit); bl->addWidget(printBtn);
     }
 
     cl->addWidget(m_searchBar);
@@ -305,13 +336,46 @@ PdfViewWidget::PdfViewWidget(QWidget *parent)
 
 }
 
-PdfViewWidget::~PdfViewWidget() = default;
+PdfViewWidget::~PdfViewWidget()
+{
+    // 关标签/退出时防抖定时器可能还没到:析构里直接落盘最后一次阅读位置
+    saveReadMemory();
+}
+
+QWidget *PdfViewWidget::takeReaderToolbar(QWidget *parent)
+{
+    if(!m_toolbarHosted) {
+        layout()->removeWidget(m_toolbar);
+        m_toolbarHosted=true;
+        m_toolbar->setProperty("headerHosted",true);
+        m_toolbar->setParent(parent);
+        m_printBtn->hide(); // The main header already has the same print action.
+        m_outlineBtn->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        m_outlineBtn->setFixedWidth(76);
+        m_zoomLabel->show();
+        m_toolbar->layout()->setContentsMargins(0,2,0,2);
+        m_toolbar->layout()->setSpacing(6);
+        m_toolbar->setSizePolicy(QSizePolicy::Fixed,QSizePolicy::Fixed);
+        setTheme(property("readerTheme").toString());
+    }
+    return m_toolbar;
+}
 
 bool PdfViewWidget::load(const QString &path)
 {
     if (!m_view->rootObject())
         return false;
-    const QPdfDocument::Error err = m_doc->load(path);
+    QPdfDocument::Error err = m_doc->load(path);
+    if (err == QPdfDocument::Error::IncorrectPassword) {
+        // 加密 PDF:此前与普通损坏文件同样弹"无法读取",连密码入口都没有
+        bool ok = false;
+        const QString pw = QInputDialog::getText(this, tr("加密 PDF"),
+            tr("该 PDF 有密码保护,请输入密码:"), QLineEdit::Password, QString(), &ok);
+        if (ok && !pw.isEmpty()) {
+            m_doc->setPassword(pw);
+            err = m_doc->load(path);
+        }
+    }
     if (err != QPdfDocument::Error::None) {
         m_loaded = false;
         return false;
@@ -323,6 +387,24 @@ bool PdfViewWidget::load(const QString &path)
     rebuildOutline();
     updateNavUi();
     m_qualityTimer->start();
+
+    // ── 恢复上次阅读状态(按路径记忆) ──
+    // 缩放有记忆则恢复自定义缩放(fitMode=0);否则保持默认适宽,只回页码。
+    // 恢复动作放到下一拍:等 QML 视图布局稳定,goToPage 才能落准。
+    QSettings pdf = AppSettings();
+    const int lastPage = pdf.value(QStringLiteral("pdfpage/") + path).toInt();
+    const double lastZoom = pdf.value(QStringLiteral("pdfzoom/") + path).toDouble();
+    QTimer::singleShot(120, this, [this, lastPage, lastZoom] {
+        if (std::isfinite(lastZoom) && lastZoom > 0.05 && lastZoom < 5.0) {
+            if (auto *root = m_view->rootObject()) {
+                QMetaObject::invokeMethod(root, "setZoom", Q_ARG(QVariant, lastZoom));
+                updateNavUi();
+            }
+        }
+        if (lastPage > 0 && lastPage <= pageCount())
+            goToPage(lastPage - 1);
+        m_restored = true;   // 之后的变化才是真实阅读行为,开始记入记忆
+    });
     return true;
 }
 
@@ -396,6 +478,7 @@ void PdfViewWidget::selectAll()
 
 void PdfViewWidget::setTheme(const QString &theme)
 {
+    setProperty("readerTheme",theme);
     const bool dark = theme == QLatin1String("dark");
     QPalette p = palette();
     p.setColor(QPalette::Window, QColor(dark ? "#202329" : "#f5f6f8"));
@@ -434,8 +517,10 @@ void PdfViewWidget::setTheme(const QString &theme)
     // Applying a stylesheet can resolve the previous theme into the root's
     // palette; finish with the new palette after every stylesheet is updated.
     setPalette(p);
+    m_toolbar->setPalette(p);
     m_toolbar->setStyleSheet(QStringLiteral(R"(
 QWidget#pdfToolbar { background:%1; border-top:1px solid %4; }
+QWidget#pdfToolbar[headerHosted="true"] { border:0; }
 QWidget#pdfPagesGroup, QWidget#pdfZoomGroup, QWidget#pdfFitGroup { background:%3; border:1px solid %4; border-radius:10px; }
 QToolButton { background:transparent; color:%2; border:0; border-radius:7px; padding:0; font-size:12px; }
 QToolButton:hover { background:%5; }
@@ -616,7 +701,7 @@ void PdfViewWidget::updateSearchUi()
 bool PdfViewWidget::eventFilter(QObject *obj, QEvent *event)
 {
     if(obj==m_view && event->type()==QEvent::DevicePixelRatioChange) m_qualityTimer->start();
-    if(obj==m_toolbar && event->type()==QEvent::Resize) {
+    if(obj==m_toolbar && !m_toolbarHosted && event->type()==QEvent::Resize) {
         const bool compact=m_toolbar->width()<660;
         m_outlineBtn->setToolButtonStyle(compact ? Qt::ToolButtonIconOnly : Qt::ToolButtonTextBesideIcon);
         m_outlineBtn->setFixedWidth(compact ? 32 : 76);
@@ -628,12 +713,18 @@ bool PdfViewWidget::eventFilter(QObject *obj, QEvent *event)
     if (obj == m_view && event->type() == QEvent::Wheel) {
         auto *we = static_cast<QWheelEvent *>(event);
         if (we->modifiers() & Qt::ControlModifier) {
-            if (we->angleDelta().y() > 0)
-                zoomIn();
-            else
-                zoomOut();
+            // 累积角度再进档:触控板捏合的 angleDelta 小而密集,
+            // 不累积会 ±0.1 粗跳。距上次事件过久先清残量,
+            // 否则上一次捏合的零头会算进很久后的下一段手势
+            if (m_lastWheelTick.isValid() && m_lastWheelTick.elapsed() > 800)
+                m_wheelAccum = 0;
+            m_lastWheelTick.start();
+            m_wheelAccum += we->angleDelta().y();
+            while (m_wheelAccum >= 120) { zoomIn(); m_wheelAccum -= 120; }
+            while (m_wheelAccum <= -120) { zoomOut(); m_wheelAccum += 120; }
             return true;
         }
+        m_wheelAccum = 0;   // 非缩放滚动打断累积
         // Accelerate discrete mouse-wheel ticks only. Pixel-based touchpad
         // scrolling, horizontal gestures and Ctrl+wheel keep their native path.
         if(we->pixelDelta().isNull() && we->angleDelta().x()==0 && we->angleDelta().y()!=0
@@ -669,6 +760,11 @@ bool PdfViewWidget::eventFilter(QObject *obj, QEvent *event)
 
 void PdfViewWidget::keyPressEvent(QKeyEvent *event)
 {
+    if (event->key() == Qt::Key_P && event->modifiers() == Qt::ControlModifier) {
+        if (m_loaded)
+            emit printWorkspaceRequested(m_path, QFileInfo(m_path).fileName(), currentPage());
+        return;
+    }
     switch (event->key()) {
     case Qt::Key_PageUp:
         goToPage(qMax(0, currentPage() - 1));
@@ -710,6 +806,9 @@ void PdfViewWidget::updateNavUi()
     const int cur = currentPage();
     const int total = pageCount();
     m_pageLabel->setText(tr("/ %1").arg(total));
+    const QString digits=QString::number(qMax(999,total));
+    m_pageSpin->setFixedWidth(QFontMetrics(m_pageSpin->font()).horizontalAdvance(digits)+8);
+    m_pageLabel->setFixedWidth(QFontMetrics(m_pageLabel->font()).horizontalAdvance(QStringLiteral("/ ")+digits)+4);
     m_spinGuard = true;
     m_pageSpin->setValue(cur + 1);
     m_spinGuard = false;
@@ -722,5 +821,22 @@ void PdfViewWidget::updateNavUi()
         m_fitWidthBtn->setChecked(root->property("fitMode").toInt()==1);
         m_fitPageBtn->setChecked(root->property("fitMode").toInt()==2);
         emit zoomChanged(zoom);
+    }
+    // 阅读记忆:恢复完成后的真实阅读行为才落盘(初始加载的 UI 刷新不算)
+    if (m_loaded && m_restored)
+        m_readMemTimer->start();
+}
+
+// 页码 + 缩放按路径落盘(防抖后执行);退出时 MainWindow 会清理失效文件的键
+void PdfViewWidget::saveReadMemory()
+{
+    if (!m_loaded || !m_restored || m_path.isEmpty())
+        return;
+    QSettings pdf = AppSettings();
+    pdf.setValue(QStringLiteral("pdfpage/") + m_path, currentPage());
+    if (auto *root = m_view->rootObject()) {
+        const double zoom = root->property("zoomFactor").toDouble();
+        if (std::isfinite(zoom) && zoom > 0.05 && zoom < 5.0)
+            pdf.setValue(QStringLiteral("pdfzoom/") + m_path, zoom);
     }
 }

@@ -29,7 +29,16 @@
         overflow: visible !important;
     }
     /* Keep a clickable line when Enter creates an empty paragraph. */
-    .vditor-ir pre.vditor-reset p:empty { min-height: calc(var(--ms-line-height, 1.0) * 1em); }
+    /* 行距下限 1.4:max() 防线 —— CJK 字形高约 1.25em,行距 1.0 时字形
+       溢出行框 3-4px,会被下一个块(代码块/表格)的不透明背景盖掉半行
+       (用户实测:mermaid 段落文字被压)。偏好设置范围同步收到 1.4~2.2 */
+    /* 滚动条颜色显式声明:系统深色模式下 Chromium 滚动条跟随系统变黑条,
+       在浅色编辑器里非常突兀(用户实测)。浅色主题浅条、深色主题深条。
+       注:CSS 不支持 // 注释 —— 旧版这里用 // 会让解析器把整条
+       html{scrollbar-color...} 规则吞掉,声明失效 */
+    html { scrollbar-color: #c8cfd9 transparent; scrollbar-width: thin; }
+    body[data-ms-theme="dark"] { scrollbar-color: #4d5560 #202329; }
+    .vditor-ir pre.vditor-reset p:empty { min-height: calc(max(var(--ms-line-height, 1.5), 1.4) * 1em); }
     /* 隐藏代码块的"复制"悬浮按钮:Typora 没有它,且它带一个 textarea,
        在空代码块上会占据整块、看起来像一团莫名其妙的灰块 */
     .vditor-copy { display: none !important; }
@@ -37,10 +46,10 @@
     .vditor-content { background: transparent !important; }
 
     /* 字号(由宿主 setFontSize 调整);正文行距由 --ms-line-height 控制
-       (默认 1.0,偏好设置可调 1.0~2.2)。代码块/公式的行距【固定独立】,
-       不随正文行距变 —— 代码卡片两态(编辑/预览)都用同一固定值,
-       点击位置映射依旧成立 */
-    .vditor-reset { font-size: var(--ms-font-size, 16px); line-height: var(--ms-line-height, 1.0); }
+       (偏好设置可调 1.4~2.2,见上方 max() 下限说明)。代码块/公式的行距
+       【固定独立】,不随正文行距变 —— 代码卡片两态(编辑/预览)都用同一
+       固定值,点击位置映射依旧成立 */
+    .vditor-reset { font-size: var(--ms-font-size, 16px); line-height: max(var(--ms-line-height, 1.5), 1.4); }
     .vditor-ir div[data-type="code-block"] pre.vditor-ir__marker--pre,
     .vditor-ir div[data-type="code-block"] pre.vditor-ir__marker--pre code,
     .vditor-ir div[data-type="code-block"] .vditor-ir__preview pre.vditor-reset,
@@ -338,6 +347,67 @@
         overflow: hidden;
         color: var(--textarea-text-color, #24292e);
     }
+    /* ── sv 源码行号槽(Typora 式)────────────────────────────────
+       每 10 行一个淡灰行号 + 光标行常显行号并整行浅灰底。层挂在
+       .vditor-content(非编辑容器),pointer-events 全关,纯视觉。
+       行号用 tabular-nums 防数字宽度抖动 */
+    body.ms-mode-sv .vditor-sv.vditor-reset {
+        padding-left: 3.2em;
+    }
+    /* ── 纯源码模式:隐藏对照预览,源码占满全宽 ───────────────────
+       与「切换源码模式」(分屏对照)是两个独立入口,底层同一编辑器 */
+    body.ms-src-plain .vditor-content > .vditor-preview {
+        display: none !important;
+    }
+    body.ms-src-plain .vditor-content > .vditor-sv.vditor-reset {
+        flex: 1 1 auto !important;
+        width: auto !important;
+        max-width: none !important;
+        padding-left: 5.2em !important;   /* 比对照源码多缩进一点,别贴左边 */
+    }
+    .ms-sv-lines {
+        position: absolute;
+        left: 0;
+        top: 0;
+        width: 100%;
+        height: 100%;
+        pointer-events: none;
+        overflow: hidden;
+        z-index: 1;
+    }
+    .ms-sv-lines .ms-sv-no {
+        position: absolute;
+        left: 0;
+        width: 2.9em;
+        box-sizing: border-box;
+        padding-right: 0.5em;
+        text-align: right;
+        font-size: 11px;
+        line-height: 1;
+        color: #c9ced4;
+        font-variant-numeric: tabular-nums;
+        transform: translateY(-50%);
+        user-select: none;
+    }
+    .ms-sv-lines .ms-sv-no.caret {
+        color: #8a9199;
+        font-weight: 600;
+    }
+    body[data-ms-theme=dark] .ms-sv-lines .ms-sv-no {
+        color: #4b4b52;
+    }
+    body[data-ms-theme=dark] .ms-sv-lines .ms-sv-no.caret {
+        color: #8b8b93;
+    }
+    .ms-sv-lines .ms-sv-hl {
+        position: absolute;
+        left: 0;
+        width: 100%;
+        background: rgba(0, 0, 0, 0.045);
+    }
+    body[data-ms-theme=dark] .ms-sv-lines .ms-sv-hl {
+        background: rgba(255, 255, 255, 0.05);
+    }
     #ms-lang-suggest {
         position: fixed;
         z-index: 12000;
@@ -465,6 +535,9 @@
     body[data-ms-theme="dark"] .vditor-ir .hljs-type { color: #4ec9b0; }
     body[data-ms-theme="dark"] .ms-hi-col .hljs-string,
     body[data-ms-theme="dark"] .vditor-ir .hljs-string { color: #ce9178; }
+    /* 属性名:浅色规则给的是深红 #b31d28,深底上对比度约 1.9:1 近乎隐形 */
+    body[data-ms-theme="dark"] .ms-hi-col .hljs-attr,
+    body[data-ms-theme="dark"] .vditor-ir .hljs-attr { color: #9cdcfe; }
     body[data-ms-theme="dark"] .ms-hi-col .hljs-number,
     body[data-ms-theme="dark"] .ms-hi-col .hljs-literal,
     body[data-ms-theme="dark"] .vditor-ir .hljs-number,
@@ -621,6 +694,42 @@
         .vditor-ir__preview {
         display: none !important;
     }
+    /* ── 表格:经典表格(默认开启,设置→经典表格可关) ─────────
+       Vditor 内容主题沿用 GitHub 的 table{display:block;overflow:auto},
+       表格被内容撑宽、出现横向滚动条、表头底色几乎看不见。
+       开启「经典表格」后:占满宽度、按内容分配列宽、清晰边框、
+       表头底色、单元格垂直居中(对齐 Typora 的经典外观)。
+       关闭(去掉 body 类)则不做任何覆盖,保留原有渲染。 */
+    body.ms-table-classic .vditor-reset table {
+        display: table !important;
+        width: 100% !important;
+        table-layout: auto;
+        border-collapse: collapse !important;
+        margin: 12px 0;
+        overflow: visible !important;
+        background: transparent;
+    }
+    body.ms-table-classic .vditor-reset table th,
+    body.ms-table-classic .vditor-reset table td {
+        border: 1px solid var(--border-color, #d0d7de) !important;
+        /* 间距对齐 Typora:6px 8px 的窄内边距在多行单元格里显得局促 */
+        padding: 8px 13px !important;
+        line-height: 1.7 !important;
+        vertical-align: middle;
+        text-align: left;
+        white-space: normal;
+        /* anywhere 而非 break-word:算列宽时也把长 URL 视为可断,
+           否则裸链接的最小宽度会把表格撑出版心(渲染时仍只在放不下才断) */
+        overflow-wrap: anywhere;
+        min-width: 3em;
+    }
+    body.ms-table-classic .vditor-reset table th {
+        background: var(--code-background, #f6f8fa) !important;
+        font-weight: 600;
+    }
+    body.ms-table-classic .vditor-reset table tbody tr:nth-child(2n) {
+        background: transparent !important;
+    }
 </style>
 </head>
 <body data-ms-theme="light">
@@ -631,10 +740,12 @@
     <script defer id="vditorKatexScript" src="vditor/dist/js/katex/katex.min.js"></script>
     <script defer id="vditorKatexChemScript" src="vditor/dist/js/katex/mhchem.min.js"></script>
 <script defer src="strong-spacing.js?v=171"></script>
-<script defer src="math-mode.js?v=173"></script>
-<script defer src="math-renderer.js?v=173"></script>
-<script defer src="latex-preference.js?v=171"></script>
+<script defer src="math-mode.js?v=174"></script>
+<script defer src="math-renderer.js?v=174"></script>
+<script defer src="latex-preference.js?v=175"></script>
 <script defer src="render-ready.js?v=144"></script>
-<script defer src="bridge.js?v=173"></script>
+<!-- bridge.js 自缓存击穿:外链 loader(非 defer,解析期执行),CSP 允许 -->
+<script src="bridge-loader.js?v=1"></script>
+<script defer src="editor-demo.js?v=7"></script>
 </body>
 </html>

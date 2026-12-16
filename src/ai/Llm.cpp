@@ -7,8 +7,34 @@
 
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QRegularExpression>
 
 namespace {
+
+// 从 400 报错文本解析允许的 max_tokens 上限。已知形态:
+//   anthropic: "max_tokens: 32000 > 8192, which is the maximum allowed number of tokens"
+//   openai:    "max_tokens is too large: 32000. Maximum 16384."
+//   gemini:    "maxOutputTokens must be <= 8192"
+int maxTokensCapFromError(const QString &error)
+{
+    // 注意锚定"允许值"而不是被拒的请求值:openai 的报错同时带两个数字
+    // ("max_tokens is too large: 32000. Maximum 16384."),先匹配具体句式
+    static const QVector<QRegularExpression> patterns = {
+        QRegularExpression(QStringLiteral("max_tokens is too large[\\s\\S]{0,80}Maximum:?\\s*(\\d{2,9})")),
+        // anthropic 形态:"max_tokens: 32000 > 8192, which is the maximum allowed..."
+        // 中间隔着被拒的请求值,[^\\d] 跨不过去,必须用 [\\s\\S]
+        QRegularExpression(QStringLiteral("max_tokens[\\s\\S]{0,40}>\\s*(\\d{2,9})")),
+        QRegularExpression(QStringLiteral("maximum[^\\d]{0,80}tokens[^\\d]{0,40}(\\d{2,9})")),
+        QRegularExpression(QStringLiteral("must be <=\\s*(\\d{2,9})")),
+        QRegularExpression(QStringLiteral("larger than (\\d{2,9})")),
+    };
+    for (const QRegularExpression &re : patterns) {
+        const auto m = re.match(error);
+        if (m.hasMatch())
+            return m.captured(1).toInt();
+    }
+    return 0;
+}
 
 // 网关对未知字段(enable_thinking 等)报错时识别出来,剥掉重试
 bool looksLikeUnknownField(const ChatResponse &r)
@@ -48,8 +74,9 @@ ChatResponse Llm::complete(const QString &system,
         return raw;
     }
 
-    auto runStream = [&](bool extras) {
-        QByteArray streamBody = LlmCodec::requestBody(cfg_.protocol, model, system, history, tools, true, cfg_.maxTokens, cfg_.thinkEffort);
+    auto runStream = [&](bool extras, int tokensOverride = 0) {
+        const int tokens = tokensOverride > 0 ? tokensOverride : cfg_.maxTokens;
+        QByteArray streamBody = LlmCodec::requestBody(cfg_.protocol, model, system, history, tools, true, tokens, cfg_.thinkEffort);
         if (!extras) {
             QJsonObject obj = QJsonDocument::fromJson(streamBody).object();
             obj.remove(QStringLiteral("enable_thinking"));
@@ -68,6 +95,14 @@ ChatResponse Llm::complete(const QString &system,
     ChatResponse streamed = runStream(true);
     if (looksLikeUnknownField(streamed) && streamed.sseEvents == 0)
         streamed = runStream(false);
+    // 直连官方端点时,过大的回复上限(默认 1000448,面向会 clamp 的网关)
+    // 会被整单 400,错误文本里带允许值("... > 4096, which is the maximum
+    // allowed number of tokens")。解析上限按其重试一次,网关用户不受影响
+    if (streamed.httpStatus == 400 && streamed.sseEvents == 0) {
+        const int capped = maxTokensCapFromError(streamed.error);
+        if (capped > 0)
+            streamed = runStream(true, capped);
+    }
 
     if (streamed.sseEvents > 0 || !streamed.text.isEmpty() || !streamed.toolCalls.isEmpty())
         return streamed;

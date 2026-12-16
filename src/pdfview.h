@@ -4,6 +4,7 @@
 
 #include <QWidget>
 #include <QImage>
+#include <QElapsedTimer>
 
 class QPdfDocument;
 class QQuickWidget;
@@ -16,6 +17,7 @@ class QToolButton;
 class QTreeView;
 class QSplitter;
 class QTimer;
+class PdfPrintPage;
 
 class PdfViewWidget : public QWidget {
     Q_OBJECT
@@ -34,9 +36,15 @@ public:
     void zoomFitPage();              // 适配整页
     void goToPage(int page);         // 0-based
 
+    QWidget *takeReaderToolbar(QWidget *parent);
+    QWidget *readerToolbar() const { return m_toolbar; }
+
     // MainWindow 菜单的"大纲"面板不适用 PDF;这个面板独立弹/收
     void toggleOutline();
     bool hasOutline() const;
+
+    // 打印工作台入口:打开独立打印窗口(携带当前文档与页码)
+    void togglePrintView();
 
     // 搜索(面板内 Ctrl+F)
     void startSearch();
@@ -53,6 +61,7 @@ signals:
     void pageChanged(int page, int total); // 状态栏联动
     void zoomChanged(double factor);        // 状态栏联动
     void aiSelectionRequested(const QString &text, int page, bool translate);
+    void printWorkspaceRequested(const QString &path, const QString &title, int currentPage);
 
 protected:
     // Ctrl+滚轮缩放 + PageUp/Down/Home/End 键盘翻页
@@ -70,9 +79,11 @@ private:
     void closeSearch();
     void fitOutlineWidth();
     void updateRenderQuality();
+    void saveReadMemory();      // 防抖落盘:当前页码 + 缩放(pdfpage/ pdfzoom/)
 
     QPdfDocument *m_doc = nullptr;
     QQuickWidget *m_view = nullptr;
+    QToolButton *m_printBtn = nullptr;
 
     // 工具栏
     QLabel *m_pageLabel = nullptr;
@@ -91,6 +102,8 @@ private:
     QSplitter *m_splitter = nullptr;
     QTimer *m_outlineTimer = nullptr;
     QTimer *m_qualityTimer = nullptr;
+    int m_wheelAccum = 0;              // Ctrl+滚轮缩放的角度累积(触控板捏合平滑)
+    QElapsedTimer m_lastWheelTick;     // 上次缩放手势时刻(清残量用)
     bool m_manualOutlineWidth = false;
     bool m_sizingOutline = false;
 
@@ -102,6 +115,11 @@ private:
     QPushButton *m_searchPrevBtn = nullptr;
 
     QString m_path;
+    bool m_toolbarHosted = false;
     bool m_loaded = false;
     bool m_spinGuard = false;
+    // 阅读记忆:按文件路径记住上次页码与缩放,重开自动恢复
+    // (m_restored 门禁:恢复完成前的 UI 刷新不得覆盖已存的记忆)
+    QTimer *m_readMemTimer = nullptr;
+    bool m_restored = false;
 };

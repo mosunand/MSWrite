@@ -1,0 +1,191 @@
+{
+  "_comment": "模型能力目录 v2（基准日期：2026-11）。按模型 ID 模糊匹配（不区分大小写、忽略日期快照后缀与 [1M]/[128k] 标注）。字段说明：contextWindow=上下文窗口 token；maxOutput=单次回复上限 token（含思考与最终回答共享预算的模型已标注）；inImage/inVideo/inPdf=输入类型；capStructured/capSearch/capSystem=模型能力；thinkLevels=推理等级（从低到高，不含“关”；对于始终开启推理的模型，该字段仅表示强度可调范围，不表示可关闭）。",
+  "version": 2,
+  "models": {
+    "deepseek-v4.1-flash": {
+      "contextWindow": 1048576,
+      "maxOutput": 393216,
+      "inImage": true,
+      "inVideo": false,
+      "inPdf": false,
+      "capStructured": true,
+      "capSearch": true,
+      "capSystem": false,
+      "thinkLevels": ["low", "high", "max"],
+      "_note": "对应 deepseek-flash 调用入口；V4.1-Flash-1017 快照，最大输出 384K，支持图像理解、工具调用、JSON Output。"
+    },
+    "deepseek-v4-pro": {
+      "contextWindow": 1048576,
+      "maxOutput": 393216,
+      "inImage": true,
+      "inVideo": false,
+      "inPdf": false,
+      "capStructured": true,
+      "capSearch": true,
+      "capSystem": false,
+      "thinkLevels": ["low", "high", "max"],
+      "_note": "1.6T 总参数 / 49B 激活，对标闭源旗舰的推理与 Agent 能力。"
+    },
+    "glm-5.3": {
+      "contextWindow": 1048576,
+      "maxOutput": 131072,
+      "inImage": false,
+      "inVideo": false,
+      "inPdf": false,
+      "capStructured": false,
+      "capSearch": true,
+      "capSystem": false,
+      "thinkLevels": ["low", "high", "max"],
+      "_note": "仅文本输入；思考始终开启，不支持 disabled。"
+    },
+    "glm-5.3-flash": {
+      "contextWindow": 1048576,
+      "maxOutput": 131072,
+      "inImage": true,
+      "inVideo": true,
+      "inPdf": true,
+      "capStructured": false,
+      "capSearch": true,
+      "capSystem": false,
+      "thinkLevels": ["low", "high", "max"],
+      "_note": "GLM-5 系列原生多模态变体，支持图像、视频与文件输入。"
+    },
+    "gpt-6-astra": {
+      "contextWindow": 1050000,
+      "maxOutput": 131072,
+      "inImage": true,
+      "inVideo": false,
+      "inPdf": false,
+      "capStructured": true,
+      "capSearch": true,
+      "capSystem": false,
+      "thinkLevels": ["low", "medium", "high", "xhigh", "max"]
+    },
+    "gpt-6.1-sol": {
+      "contextWindow": 1050000,
+      "maxOutput": 131072,
+      "inImage": true,
+      "inVideo": false,
+      "inPdf": false,
+      "capStructured": true,
+      "capSearch": true,
+      "capSystem": false,
+      "thinkLevels": ["low", "medium", "high", "xhigh", "max"]
+    },
+    "gpt-5.6-sol": {
+      "contextWindow": 1050000,
+      "maxOutput": 131072,
+      "inImage": true,
+      "inVideo": false,
+      "inPdf": false,
+      "capStructured": true,
+      "capSearch": true,
+      "capSystem": false,
+      "thinkLevels": ["low", "medium", "high", "xhigh", "max"]
+    },
+    "claude-fable-5.2": {
+      "contextWindow": 1048576,
+      "maxOutput": 131072,
+      "inImage": true,
+      "inVideo": false,
+      "inPdf": true,
+      "capStructured": false,
+      "capSearch": true,
+      "capSystem": true,
+      "thinkLevels": ["low", "medium", "high", "xhigh", "max"],
+      "_note": "adaptive thinking 始终开启；默认 effort 为 high。"
+    },
+    "claude-opus-5.5": {
+      "contextWindow": 1048576,
+      "maxOutput": 131072,
+      "inImage": true,
+      "inVideo": false,
+      "inPdf": true,
+      "capStructured": false,
+      "capSearch": true,
+      "capSystem": true,
+      "thinkLevels": ["low", "medium", "high", "xhigh", "max"]
+    },
+    "gemini-4-carbon": {
+      "contextWindow": 1048576,
+      "maxOutput": 1048576,
+      "inImage": true,
+      "inVideo": true,
+      "inPdf": true,
+      "capStructured": true,
+      "capSearch": true,
+      "capSystem": false,
+      "thinkLevels": ["low", "high"],
+      "_note": "统一输入输出上下文；默认同步输出 64K，long decode 可扩展至 1M。"
+    },
+    "gemini-4-argon": {
+      "contextWindow": 1048576,
+      "maxOutput": 1048576,
+      "inImage": true,
+      "inVideo": true,
+      "inPdf": true,
+      "capStructured": true,
+      "capSearch": true,
+      "capSystem": false,
+      "thinkLevels": ["low", "high"]
+    },
+    "gemini-4-hydrogen": {
+      "contextWindow": 1048576,
+      "maxOutput": 1048576,
+      "inImage": true,
+      "inVideo": true,
+      "inPdf": true,
+      "capStructured": true,
+      "capSearch": true,
+      "capSystem": false,
+      "thinkLevels": ["low", "high"],
+      "_note": "面向快速 Agent 工作流的效率变体，默认同步输出 64K。"
+    },
+    "qwen4-max": {
+      "contextWindow": 1048576,
+      "maxOutput": 393216,
+      "inImage": true,
+      "inVideo": true,
+      "inPdf": false,
+      "capStructured": true,
+      "capSearch": true,
+      "capSystem": false,
+      "thinkLevels": ["low", "medium", "xhigh"],
+      "_note": "最大输出为思考与最终回答共享预算；预览期通过 Token Plan 提供。"
+    },
+    "qwen3.8-flash": {
+      "contextWindow": 1048576,
+      "maxOutput": 32768,
+      "inImage": true,
+      "inVideo": false,
+      "inPdf": false,
+      "capStructured": false,
+      "capSearch": true,
+      "capSystem": false,
+      "thinkLevels": ["low", "high"]
+    },
+    "kimi-k3.1-pro": {
+      "contextWindow": 1048576,
+      "maxOutput": 65536,
+      "inImage": true,
+      "inVideo": false,
+      "inPdf": false,
+      "capStructured": false,
+      "capSearch": true,
+      "capSystem": false,
+      "thinkLevels": ["low", "high", "max"],
+      "_note": "推理始终开启，不支持 thinking 参数；默认 effort 为 max。"
+    },
+    "kimi-k3": {
+      "contextWindow": 1048576,
+      "maxOutput": 65536,
+      "inImage": true,
+      "inVideo": false,
+      "inPdf": false,
+      "capStructured": false,
+      "capSearch": true,
+      "capSystem": false,
+      "thinkLevels": ["low", "high", "max"]
+    }
+  }
+}

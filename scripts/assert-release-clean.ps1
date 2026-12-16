@@ -1,3 +1,4 @@
+# Mswrite 发布前凭据审计:发现疑似 API Key / 运行凭据即失败,发布物必须干净。
 # Fail closed without ever printing credential values or matching source lines.
 param(
     [Parameter(Mandatory = $true)][string]$Path,
@@ -28,8 +29,8 @@ foreach ($file in $files) {
         $issues.Add("$relative : linked file is not a release input")
         continue
     }
-    if ($Release -and ($relative -match '(?i)(^|[\\/])(MSWriteData|webview-data|export-tmp|\.ms-agent|\.cc-switch|\.codex)([\\/]|$)' -or
-        $file.Name -match '(?i)^(ai-providers.*\.json|providers\.json|ai-session.*\.json|auth\.json|credentials.*|\.env(?:\..*)?|mswrite\.log.*|ai-doctor\.txt|ai-smoke\.txt)$')) {
+    if ($Release -and ($relative -match '(?i)(^|[\\/])(MSWriteData|webview-data|export-tmp|cache|logs|\.ms-agent|\.cc-switch|\.codex)([\\/]|$)' -or
+        $file.Name -match '(?i)^(ai-providers.*\.json|providers\.json|ai-session.*\.json|auth\.json|credentials.*|\.env(?:\..*)?|mswrite\.log.*|ai-doctor\.txt|ai-smoke.txt|mswrite.ini)$')) {
         $issues.Add("$relative : private runtime file")
     }
     $bytes = [IO.File]::ReadAllBytes($file.FullName)

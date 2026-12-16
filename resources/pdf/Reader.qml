@@ -38,7 +38,10 @@ Rectangle {
 
     function fit() {
         if (pdf.status !== PdfDocument.Ready || width < 1 || height < 1) return
-        if (fitMode === 1) viewer.scaleToWidth(width - 32, height - 24)
+        // 列宽 provider 是 max(pageTable.width, maxPageWidth*scale+16):适宽
+        // 要压住溢出,scale 必须让 maxPageWidth*scale ≤ pageTable.width−16,
+        // 否则差 2-4px 就会常驻一条几乎满宽、拖不动的横向滚动条
+        if (fitMode === 1) viewer.scaleToWidth(pageTable ? pageTable.width - 16 : width - 32, height - 24)
         else if (fitMode === 2) viewer.scaleToPage(width - 32, height - 24)
     }
     function setZoom(value) { fitMode = 0; viewer.renderScale = value }
@@ -86,6 +89,10 @@ Rectangle {
         id: pdf
         onStatusChanged: if (pdf.status === PdfDocument.Ready) fitTimer.restart()
     }
+    // 文本光标(QML 层面的保险):宿主控件上的 setCursor 会被 Quick 内部项
+    // 覆盖,悬停时有时又退回默认箭头。HoverHandler 覆盖整个查看区,
+    // 不拦截任何点击,只负责光标形态。
+    HoverHandler { cursorShape: Qt.IBeamCursor }
     PdfMultiPageView {
         id: viewer
         objectName: "pdfPages"

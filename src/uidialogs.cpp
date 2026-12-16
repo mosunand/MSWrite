@@ -1,3 +1,4 @@
+#include "fileservice.h"
 #include "uidialogs.h"
 #include "ai/MswriteSkill.h"
 #include <QApplication>
@@ -206,7 +207,7 @@ void UiDialogs::showAbout(QWidget *parent,const QString &theme)
     layout->addWidget(label(QObject::tr("特别感谢智谱（Zhipu AI）的 GLM-5.3 与 GLM-5.3-Flash 大模型。\n本应用的开发过程与 AI 能力均由 GLM 驱动。"),d,true));
     layout->addStretch();
     // 陪伴天数:自首次完成欢迎仪式(welcomeFirstAt)起算,不足一天按 1 天
-    const QString firstStr = QSettings().value(QStringLiteral("welcomeFirstAt")).toString();
+    const QString firstStr = AppSettings().value(QStringLiteral("welcomeFirstAt")).toString();
     if (!firstStr.isEmpty()) {
         const QDate first = QDate::fromString(firstStr, Qt::ISODate);
         if (first.isValid()) {
@@ -250,7 +251,7 @@ void UiDialogs::showSkills(QWidget *parent,const QString &theme)
     QObject::connect(buttons,&QDialogButtonBox::accepted,d,[d,path,status]{
         const QFileInfo folder(path->text());
         if(!folder.isDir() || !folder.isReadable()){status->setText(QObject::tr("请选择可读取的目录"));return;}
-        QSettings().setValue(QStringLiteral("aiSkillsDir"),folder.absoluteFilePath());d->close();
+        AppSettings().setValue(QStringLiteral("aiSkillsDir"),folder.absoluteFilePath());d->close();
     });
     QObject::connect(buttons,&QDialogButtonBox::rejected,d,&QDialog::close);
     layout->addWidget(buttons);refresh();d->show();
@@ -368,13 +369,13 @@ QFrame#separator { background:%5; max-height:1px; border:none; }
     lineLabels->addWidget(lineHint);
     lineRow->addLayout(lineLabels, 1);
     auto *lh = new QDoubleSpinBox(card);
-    lh->setRange(1.0, 2.2);
+    lh->setRange(1.4, 2.2);
     lh->setSingleStep(0.05);
     lh->setDecimals(2);
     lh->setFixedWidth(150);
     lh->setAlignment(Qt::AlignLeft);
-    lh->setValue(QSettings().value(QStringLiteral("lineHeight"), 1.0).toDouble());
-    lh->setToolTip(QObject::tr("范围 1.00 到 2.20"));
+    lh->setValue(qMax(1.4, AppSettings().value(QStringLiteral("lineHeight"), 1.5).toDouble()));
+    lh->setToolTip(QObject::tr("范围 1.40 到 2.20"));
     lineRow->addWidget(lh, 0, Qt::AlignTop);
     cardLay->addLayout(lineRow);
 
@@ -394,19 +395,28 @@ QFrame#separator { background:%5; max-height:1px; border:none; }
     motto->setObjectName(QStringLiteral("mottoEdit"));
     motto->setValidator(makeMottoValidator(&d));
     motto->setPlaceholderText(QObject::tr("例如：专注写作"));
-    motto->setText(QSettings().value(QStringLiteral("motto")).toString());
+    motto->setText(AppSettings().value(QStringLiteral("motto")).toString());
     mottoRow->addWidget(motto, 0);
     motto->setMinimumWidth(260);
     cardLay->addLayout(mottoRow);
 
+    const QString storedMathMode = AppSettings().value(QStringLiteral("mathMode")).toString();
     auto *mathjax = new QCheckBox(QObject::tr("MathJax 公式模式"), card);
     mathjax->setObjectName(QStringLiteral("mathModeCheck"));
-    mathjax->setChecked(QSettings().value(QStringLiteral("mathMode")).toString()
-                       == QLatin1String("mathjax"));
+    // 原始值未归一化:空值/非法值必须回落到未勾选
+    mathjax->setChecked(storedMathMode == QLatin1String("mathjax")
+        || storedMathMode == QLatin1String("dual"));
     cardLay->addWidget(mathjax);
+    auto *mathDual = new QCheckBox(QObject::tr("兼容 $ 公式（双渲染）"), card);
+    mathDual->setObjectName(QStringLiteral("mathDualCheck"));
+    mathDual->setChecked(storedMathMode == QLatin1String("dual"));
+    mathDual->setEnabled(mathjax->isChecked());
+    cardLay->addWidget(mathDual);
+    QObject::connect(mathjax, &QCheckBox::toggled, mathDual, &QCheckBox::setEnabled);
     auto *mathHint = new QLabel(QObject::tr(
-        "勾选：只渲染 \\(...\\) 和 \\[...\\]，$...$ 和 $$...$$ 保留原文。\n"
-        "未勾选：使用传统 LaTeX / Markdown 公式模式。"), card);
+        "勾选 MathJax：渲染 \\(...\\) 和 \\[...\\]（GPT 输出格式）。\n"
+        "再勾选双渲染：$...$ 和 $$...$$ 也同时渲染，两族定界符可混用。\n"
+        "都不勾选：使用传统 LaTeX / Markdown 公式模式。"), card);
     mathHint->setObjectName(QStringLiteral("hint"));
     mathHint->setWordWrap(true);
     cardLay->addWidget(mathHint);
@@ -426,9 +436,11 @@ QFrame#separator { background:%5; max-height:1px; border:none; }
     QObject::connect(ok, &QPushButton::clicked, &d, &QDialog::accept);
     if (d.exec() != QDialog::Accepted)
         return false;
-    QSettings().setValue(QStringLiteral("lineHeight"), lh->value());
-    QSettings().setValue(QStringLiteral("motto"), motto->text().trimmed());
-    QSettings().setValue(QStringLiteral("mathMode"),
-                         mathjax->isChecked() ? QStringLiteral("mathjax") : QStringLiteral("markdown"));
+    AppSettings().setValue(QStringLiteral("lineHeight"), lh->value());
+    AppSettings().setValue(QStringLiteral("motto"), motto->text().trimmed());
+    AppSettings().setValue(QStringLiteral("mathMode"),
+        !mathjax->isChecked() ? QStringLiteral("markdown")
+        : mathDual->isChecked() ? QStringLiteral("dual")
+        : QStringLiteral("mathjax"));
     return true;
 }

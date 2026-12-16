@@ -47,7 +47,8 @@ body {
 .vditor-reset hr { border-color: #3c3c3c; }
 .vditor-reset img { background: #ffffff; } /* 白底图不刺眼 */
 
-::selection { background: rgba(86, 156, 214, 0.35); }
+/* 选中色对齐 Typora 夜间:低饱和蓝灰,不抢正文对比 */
+::selection { background: #2f4a6b; color: inherit; }
 
 ::-webkit-scrollbar { width: 10px; height: 10px; }
 ::-webkit-scrollbar-thumb { background: #4a4a4a; border-radius: 5px; }

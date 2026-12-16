@@ -8,6 +8,7 @@
 #include "ai/AiProviders.h"
 
 #include <QFrame>
+#include <cmath>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPainter>
@@ -118,8 +119,18 @@ inline void disableDwmShadow(QWidget *w)
 inline QString ctxBadge(int tokens)
 {
     if (tokens <= 0) return QString();
-    if (tokens % 1048576 == 0) return QStringLiteral("%1M").arg(tokens / 1048576);
+    // 与其余面板同规则:100 万 = 1M;每超 25 万进一档(1.25M/1.5M/…)
+    if (tokens >= 1000000) {
+        const int quarter = tokens / 250000;   // 每 25 万进一档
+        const double m = quarter / 4.0;
+        const QString text = quarter % 4 == 0 ? QString::number(quarter / 4)
+                           : quarter % 2 == 0 ? QString::number(m, 'f', 1)
+                           : QString::number(m, 'f', 2);
+        return text + QStringLiteral("M");
+    }
+    if (tokens >= 999500) return QStringLiteral("1M");
     if (tokens % 1024 == 0) return QStringLiteral("%1k").arg(tokens / 1024);
+    if (tokens >= 100000) return QStringLiteral("%1k").arg(qRound(tokens / 1000.0));
     return QString::number(tokens);
 }
 
@@ -224,7 +235,7 @@ private:
 
         // 这里是 Mswrite 自己的供应商分组提示，不复制 ZCode 的订阅/当前模型区域。
         auto *section = aimodelpicker_detail::makeRow(
-            this, dark_, tr("我的ai供应商"), QString(), QString(), false, true);
+            this, dark_, tr("我的模型"), QString(), QString(), false, true);
         section->setCursor(Qt::ArrowCursor);
         root->addWidget(section);
         root->addWidget(aimodelpicker_detail::makeSeparator(this, dark_));

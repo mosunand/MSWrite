@@ -1,4 +1,5 @@
 #include "mainwindow.h"
+#include "version.h"
 
 #include "ai/AiChatDock.h"
 #include "ai/AiDoctor.h"
@@ -10,6 +11,7 @@
 #include "ai/Types.h"
 
 #include <QApplication>
+#include <QTranslator>
 #include <QCommandLineParser>
 #include <QDateTime>
 #include <QFile>
@@ -31,8 +33,7 @@ void fileMessageHandler(QtMsgType type, const QMessageLogContext &, const QStrin
     // Qt calls message handlers on the emitting thread, including AI workers.
     static QMutex mutex;
     const QMutexLocker lock(&mutex);
-    static QFile log(QCoreApplication::applicationDirPath()
-                     + QStringLiteral("/mswrite.log"));
+    static QFile log(AppData::logDir() + QStringLiteral("/mswrite.log"));
     if (log.isOpen() && log.size() > 2 * 1024 * 1024) {
         log.close();
         const QString previous = log.fileName() + QStringLiteral(".1");
@@ -94,12 +95,12 @@ int runAiDoctor()
                             QString::fromUtf8(hr.body.left(400)));
         }
     }
-    QFile f(QCoreApplication::applicationDirPath() + QStringLiteral("/ai-doctor.txt"));
+    QFile f(AppData::logDir() + QStringLiteral("/ai-doctor.txt"));
     if (f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
         f.write(out.toUtf8());
         f.close();
     }
-    qWarning() << "Mswrite: AI 诊断完成,报告在" << QCoreApplication::applicationDirPath()
+    qWarning() << "Mswrite: AI 诊断完成,报告在" << AppData::logDir()
                << "/ai-doctor.txt";
     return 0;
 }
@@ -190,12 +191,12 @@ int runAiSmoke(const QStringList &args)
                    .arg(r.inputTokens)
                    .arg(r.outputTokens);
     }
-    QFile f(QCoreApplication::applicationDirPath() + QStringLiteral("/ai-smoke.txt"));
+    QFile f(AppData::logDir() + QStringLiteral("/ai-smoke.txt"));
     if (f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
         f.write(out.toUtf8());
         f.close();
     }
-    qWarning() << "Mswrite: AI 冒烟完成,报告在" << QCoreApplication::applicationDirPath()
+    qWarning() << "Mswrite: AI 冒烟完成,报告在" << AppData::logDir()
                << "/ai-smoke.txt";
     return 0;
 }
@@ -207,13 +208,27 @@ int main(int argc, char *argv[])
     // WebView2 使用 STA,原生剪贴板/拖放还需要 OLE 初始化。
     const HRESULT comInit = OleInitialize(nullptr);
 
+
+
     QApplication app(argc, argv);
+    QTranslator qtChinese;
+    if(qtChinese.load(QStringLiteral(":/i18n/qtbase_zh_CN.qm"))) app.installTranslator(&qtChinese);
     QApplication::setApplicationName(QStringLiteral("Mswrite"));
     QApplication::setOrganizationName(QStringLiteral("Mswrite"));
-    QApplication::setApplicationVersion(QStringLiteral(MSWRITE_VERSION));
+    // 显示版本 = 数字版本 + 可选预发布后缀(version.h 唯一来源):
+    // 正式版 "3.5.0",预发布 "3.5.0-beta"。文件属性数字段保持纯数字。
+    const QString versionSuffix = QStringLiteral(MSWRITE_VERSION_SUFFIX);
+    QApplication::setApplicationVersion(versionSuffix.isEmpty()
+        ? QStringLiteral(MSWRITE_VERSION)
+        : QStringLiteral(MSWRITE_VERSION) + QLatin1Char('-') + versionSuffix);
+    // 可移植数据根:先安装日志处理器(迁移过程本身要进 mswrite.log),
+    // 再迁移旧注册表配置与 %APPDATA% 的 AI 数据 → 本 run 起所有配置/缓存/
+    // 日志都跟随 exe,不进 C 盘
     qInstallMessageHandler(fileMessageHandler);
+    AppData::migrateOnce();
 
     const QStringList args = QCoreApplication::arguments();
+    const bool optAiConfig = args.contains(QStringLiteral("--ai-config"));
     if (args.contains(QStringLiteral("--ai-doctor")))
         return runAiDoctor();
     if (args.contains(QStringLiteral("--ai-smoke")))
@@ -221,8 +236,16 @@ int main(int argc, char *argv[])
 
     QCommandLineParser parser;
     parser.addHelpOption();
+    // 内部参数:Ctrl+Shift+N 拉起的新进程用它隔离 WebView2 用户数据目录
+    // (两个浏览器进程共用一个 UDF 会导致新窗口内核创建失败)
+    QCommandLineOption udfSuffixOpt(QStringLiteral("udf-suffix"),
+                                    QStringLiteral("internal: webview data dir suffix"),
+                                    QStringLiteral("suffix"));
+    parser.addOption(udfSuffixOpt);
     parser.addPositionalArgument(QStringLiteral("file"), QStringLiteral("要打开的 Markdown 文件"));
     parser.process(app);
+    if (parser.isSet(udfSuffixOpt))
+        qputenv("MSWRITE_UDF_SUFFIX", parser.value(udfSuffixOpt).toUtf8());
 
     MainWindow win(nullptr, parser.positionalArguments().value(0));
     win.setWindowIcon(QIcon(QStringLiteral(":/logo.ico")));
@@ -252,6 +275,9 @@ int main(int argc, char *argv[])
             qWarning() << "Mswrite: 启动几何异常已重置";
         }
     });
+    if (optAiConfig) {
+        QTimer::singleShot(800, &win, [&win]() { win.openAiConfig(&win); });
+    }
     const int code = app.exec();
     if (SUCCEEDED(comInit))
         OleUninitialize();

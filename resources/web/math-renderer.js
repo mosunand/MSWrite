@@ -272,20 +272,20 @@
         exportStyle() { return document.getElementById('MJX-SVG-styles')?.outerHTML || ''; }
     };
     // Vditor's internal renderer receives an unhandled engine name in MathJax
-    // mode. Observe each newly parsed preview rather than letting its default
-    // MathJax settings or KaTeX render the wrong delimiters.
+    // and dual modes. Observe each newly parsed preview rather than letting
+    // its default MathJax settings or KaTeX render the wrong delimiters.
     let scheduled = false;
     new MutationObserver(() => {
-        if (scheduled || window.msMathMode?.getMode() !== 'mathjax') return;
+        if (scheduled || window.msMathMode?.getMode() === 'markdown') return;
         scheduled = true;
         queueMicrotask(() => {
             scheduled = false;
-            if (window.msMathMode?.getMode() === 'mathjax' && document.body) render(document.body);
+            if (window.msMathMode?.getMode() !== 'markdown' && document.body) render(document.body);
         });
     }).observe(document.documentElement, { childList: true, subtree: true });
     if (window.Vditor) {
         const original = Vditor.mathRender;
-        Vditor.mathRender = (root, options) => window.msMathMode?.getMode() === 'mathjax'
+        Vditor.mathRender = (root, options) => window.msMathMode?.getMode() !== 'markdown'
             ? render(root) : original(root, options);
     }
 })();
